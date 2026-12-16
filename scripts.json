@@ -6,5 +6,9 @@
   {
     "name": "ArabSpin Farming",
     "url": "loadstring(game:HttpGet(\"https://vault.pandauth.com/kvs/a510e02878a55fa5\"))()"
+  },
+  {
+    "name": "UrbanReload PVP",
+    "url": "loadstring(game:HttpGet(\"https://vault.pandauth.com/kvs/1e8da215346ef80c\"))()"
   }
 ]
