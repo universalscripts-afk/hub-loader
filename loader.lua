@@ -77,6 +77,15 @@ local function IsPointerMoveInput(input)
 		or input.UserInputType == Enum.UserInputType.Touch
 end
 
+local function ExtractRawUrl(rawVal)
+	if type(rawVal) ~= "string" then
+		return nil
+	end
+	local trimmed = string.match(rawVal, "^%s*(.-)%s*$") or ""
+	local extracted = string.match(trimmed, 'https?://[%w%-._~:/?#%[%]@!$&\'()*+,;=]+')
+	return extracted or trimmed
+end
+
 local function ResolveBackgroundImage()
 	if Config.UseCustomBackgroundFile and writefile and getcustomasset then
 		local ok = pcall(function()
@@ -113,10 +122,11 @@ local function FetchScripts()
 
 	local valid = {}
 	for _, entry in ipairs(parsed) do
-		if type(entry) == "table" and type(entry.name) == "string" and type(entry.url) == "string" then
+		local cleanUrl = type(entry) == "table" and ExtractRawUrl(entry.url) or nil
+		if type(entry) == "table" and type(entry.name) == "string" and cleanUrl and cleanUrl ~= "" then
 			table.insert(valid, {
 				name = entry.name,
-				url = entry.url,
+				url = cleanUrl,
 			})
 		end
 	end
@@ -513,7 +523,11 @@ local uiOk, uiErr = pcall(function()
 		runBtn.MouseButton1Click:Connect(function()
 			runBtn.Text = "..."
 			local ok, err = pcall(function()
-				local code = game:HttpGet(item.url)
+				local targetUrl = ExtractRawUrl(item.url)
+				if not targetUrl or not string.match(targetUrl, "^https?://") then
+					error("Invalid URL in scripts.json")
+				end
+				local code = game:HttpGet(targetUrl)
 				local fn = loadstring(code)
 				if type(fn) ~= "function" then
 					error("Invalid Lua chunk")
