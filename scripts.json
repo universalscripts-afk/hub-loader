@@ -1,1 +1,6 @@
-[]
+[
+  {
+    "name": "ArabSpin PVP",
+    "url": "loadstring(game:HttpGet(\"https://vault.pandauth.com/kvs/c97ef3146b2149d3\"))()"
+  }
+]
