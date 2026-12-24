@@ -1,0 +1,3300 @@
+-- ==========================================
+--  ARABSPIN PVP HUB (MERGED UI + PVP LOGIC + FLOATING BUTTONS)
+--  Tabs: PVP | BUTTONS | TP | CRATE | ESP | CONFIG
+-- ==========================================
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local VirtualInputManager = game:GetService("VirtualInputManager")
+local HttpService = game:GetService("HttpService")
+local TextChatService = game:GetService("TextChatService")
+local TeleportService = game:GetService("TeleportService")
+local ProximityPromptService = game:GetService("ProximityPromptService")
+
+local LocalPlayer = Players.LocalPlayer
+if not LocalPlayer then
+	Players:GetPropertyChangedSignal("LocalPlayer"):Wait()
+	LocalPlayer = Players.LocalPlayer
+end
+
+local PlayerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui") or LocalPlayer:WaitForChild("PlayerGui", 15)
+if not PlayerGui then
+	warn("[PVP-HUB] PlayerGui not found")
+	return
+end
+
+local CoreGui = nil
+pcall(function() CoreGui = game:GetService("CoreGui") end)
+
+local UiParent = PlayerGui
+if CoreGui then
+	local ok, gui = pcall(function()
+		local f = Instance.new("Folder")
+		f.Name = "_CoreGuiTest"
+		f.Parent = CoreGui
+		f:Destroy()
+		return CoreGui
+	end)
+	if ok and gui then UiParent = gui end
+end
+
+local Camera = workspace.CurrentCamera
+
+local InstanceId = HttpService:GenerateGUID(false)
+getgenv().PVPHUB_ACTIVE_INSTANCE = InstanceId
+getgenv().ARABSPIN_ESP_STOP = false
+
+local function IsCurrentInstance()
+	return getgenv().PVPHUB_ACTIVE_INSTANCE == InstanceId
+end
+
+local TouchEnumItem = nil
+pcall(function()
+	TouchEnumItem = Enum.UserInputType:FromName("Touch")
+end)
+
+local function IsPointerDownInput(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 then
+		return true
+	end
+	if TouchEnumItem and input.UserInputType == TouchEnumItem then
+		return true
+	end
+	return false
+end
+
+local function IsPointerMoveInput(input)
+	if input.UserInputType == Enum.UserInputType.MouseMovement then
+		return true
+	end
+	if TouchEnumItem and input.UserInputType == TouchEnumItem then
+		return true
+	end
+	return false
+end
+
+local function DetectMobileLayout()
+	local cam = workspace.CurrentCamera
+	local vp = (cam and cam.ViewportSize) or Vector2.new(1280, 720)
+	local minDim = math.min(vp.X, vp.Y)
+	local isTouch = UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled
+	local isSmallScreen = (vp.X < 700) or (vp.Y < 470) or (minDim < 460)
+	return (isTouch and isSmallScreen) or (vp.X < 620) or (vp.Y < 430), vp
+end
+
+local IsMobile = DetectMobileLayout()
+
+local Config = {
+	HubTitle = "ARABSPIN PVP",
+	SubTitle = ".gg/pvphub",
+	MenuBackgroundAssetId = "rbxassetid://108677386535314",
+	MenuBackgroundTransparency = 0,
+	SitHoldTime = 0.08,
+	BehindPlayerDistance = 3,
+	RequireAtmKeywordOnPrompt = false,
+	MaxTargetDistance = math.huge,
+	WeaponEspMaxDistance = math.huge,
+	WeaponEspTextSize = IsMobile and 11 or 13,
+	WeaponEspTagWidth = IsMobile and 260 or 340,
+	WeaponEspTagHeight = 20,
+	PlayerEspOffsetY = 2.0,
+	WeaponEspBaseOffsetY = 3.8,
+	AutoOpenAndSkip = false,
+	PerRoleCooldown = 0.25,
+	SaveFileName = "PvpDarkHub_Config.json",
+	Locations = {
+		{ Name = "Omega Green House", CFrame = CFrame.new(142.0, 260.6, 48.0), Path = { "Workspace", "Map", "OmegaGreenhouse", "Glass" } },
+		{ Name = "E Sht", CFrame = CFrame.new(752.4, 252.5, -283.5), Path = { "Workspace", "Map", "NPCs", "BasketballCourtDealer" } },
+		{ Name = "Pawn Shop", CFrame = CFrame.new(1175.47, 254.95, -568.12) },
+		{ Name = "Gun Store", CFrame = CFrame.new(-206.20, 255.02, -220.00) },
+		{ Name = "Car Shop", CFrame = CFrame.new(121.26, 255.19, 507.06) },
+		{ Name = "Jacks Hardware", CFrame = CFrame.new(-119.22, 254.96, 153.43) },
+		{ Name = "Fish Selling", CFrame = CFrame.new(-275.06, 255.99, 400.62) },
+		{ Name = "Limited Time Shop", CFrame = CFrame.new(1544.97, 254.89, -685.29) },
+	},
+}
+
+local State = {
+	SilentAimEnabled = true,
+	AimPart = "Head",
+	AutoShootEnabled = false,
+	WallCheckEnabled = true,
+	ShowFovCircle = true,
+	EspEnabled = false,
+	WeaponEspEnabled = true,
+	HideUsernameEnabled = false,
+	FpsBoostEnabled = false,
+	ZeroHoldPromptsEnabled = false,
+	Collapsed = false,
+	FovRadius = IsMobile and 170 or 240,
+	SilentAimKey = Enum.KeyCode.Q,
+	AutoShootKey = Enum.KeyCode.R,
+	ListeningForBind = nil,
+	ActiveSliderDrag = nil,
+	ActiveButtonDrag = nil,
+	FreezeButtonsEnabled = false,
+	ShowSilentAimButton = false,
+	ShowWallCheckButton = false,
+	ShowAutoShootButton = false,
+	ButtonPositions = {
+		SilentAim = { rightSide = true, y = 110 },
+		WallCheck = { rightSide = true, y = 250 },
+		AutoShoot = { rightSide = true, y = 320 },
+	},
+	Whitelist = {},
+	SavedDeathCFrame = nil,
+	Crate = {
+		LastAction = "Idle",
+		BuyCount = 0,
+		SkipCount = 0,
+		LastBuyClock = 0,
+		LastSkipClock = 0,
+	},
+}
+
+local UI = {}
+local ESP = {
+	Players = {},
+	Weapons = {},
+	Cache = {},
+	Templates = {},
+	Weights = {
+		fire_rate = 5,
+		damage = 5,
+		Base_MagSize = 4,
+		AmmoType = 2,
+		automatic = 2,
+		accuracy = 2,
+		range = 2,
+		RarityPrice = 2,
+	},
+}
+
+local CachedHubGui = nil
+local FocusedExternalTextBox = nil
+
+UserInputService.TextBoxFocused:Connect(function(box)
+	if CachedHubGui and box:IsDescendantOf(CachedHubGui) then
+		FocusedExternalTextBox = nil
+		return
+	end
+	FocusedExternalTextBox = box
+end)
+
+UserInputService.TextBoxFocusReleased:Connect(function(box)
+	if FocusedExternalTextBox == box then
+		FocusedExternalTextBox = nil
+	end
+end)
+
+local function RejoinServer()
+	local ok, err = pcall(function()
+		TeleportService:Teleport(game.PlaceId, LocalPlayer)
+	end)
+	if not ok then
+		warn("[PVP-HUB] Rejoin failed:", tostring(err))
+	end
+end
+
+local function IsPlayerTypingInChatOrBox()
+	if FocusedExternalTextBox and FocusedExternalTextBox.Parent and FocusedExternalTextBox:IsFocused() then
+		return true
+	end
+	local focused = UserInputService:GetFocusedTextBox()
+	if focused ~= nil and not (CachedHubGui and focused:IsDescendantOf(CachedHubGui)) then
+		return true
+	end
+	local okChat, isChatFocused = pcall(function()
+		local cfg = TextChatService:FindFirstChildOfClass("TextChatInputBarConfiguration")
+		return cfg and cfg.IsFocused == true
+	end)
+	return okChat and isChatFocused or false
+end
+
+local function CanUseFileSystem()
+	return typeof(writefile) == "function" and typeof(readfile) == "function"
+end
+
+local function KeyCodeToName(kc)
+	return kc and kc.Name or nil
+end
+
+local function NameToKeyCode(name)
+	if typeof(name) ~= "string" or name == "" or name == "NONE" then
+		return nil
+	end
+	local ok, kc = pcall(function()
+		return Enum.KeyCode[name]
+	end)
+	return (ok and typeof(kc) == "EnumItem") and kc or nil
+end
+
+local function SaveConfig()
+	if not IsCurrentInstance() or not CanUseFileSystem() then return false end
+	local okEncode, jsonStr = pcall(function()
+		return HttpService:JSONEncode({
+			SilentAimEnabled = State.SilentAimEnabled,
+			AimPart = State.AimPart,
+			AutoShootEnabled = State.AutoShootEnabled,
+			WallCheckEnabled = State.WallCheckEnabled,
+			ShowFovCircle = State.ShowFovCircle,
+			EspEnabled = State.EspEnabled,
+			WeaponEspEnabled = State.WeaponEspEnabled,
+			HideUsernameEnabled = State.HideUsernameEnabled,
+			FpsBoostEnabled = State.FpsBoostEnabled,
+			ZeroHoldPromptsEnabled = State.ZeroHoldPromptsEnabled,
+			FovRadius = State.FovRadius,
+			AutoOpenAndSkip = Config.AutoOpenAndSkip,
+			SilentAimKey = KeyCodeToName(State.SilentAimKey),
+			AutoShootKey = KeyCodeToName(State.AutoShootKey),
+			FreezeButtonsEnabled = State.FreezeButtonsEnabled,
+			ShowSilentAimButton = State.ShowSilentAimButton,
+			ShowWallCheckButton = State.ShowWallCheckButton,
+			ShowAutoShootButton = State.ShowAutoShootButton,
+			ButtonPositions = State.ButtonPositions,
+			Whitelist = State.Whitelist,
+		})
+	end)
+	if not okEncode or not jsonStr then return false end
+	return pcall(function() writefile(Config.SaveFileName, jsonStr) end)
+end
+
+local function LoadConfig()
+	if not CanUseFileSystem() then return end
+	if typeof(isfile) == "function" then
+		local okExists, exists = pcall(function() return isfile(Config.SaveFileName) end)
+		if not okExists or not exists then return end
+	end
+	local okRead, raw = pcall(function() return readfile(Config.SaveFileName) end)
+	if not okRead or typeof(raw) ~= "string" or raw == "" then return end
+	local okDecode, data = pcall(function() return HttpService:JSONDecode(raw) end)
+	if not okDecode or typeof(data) ~= "table" then return end
+
+	if typeof(data.SilentAimEnabled) == "boolean" then State.SilentAimEnabled = data.SilentAimEnabled end
+	if typeof(data.AimPart) == "string" and data.AimPart ~= "" then
+		State.AimPart = data.AimPart
+	elseif typeof(data.CameraAimbotPart) == "string" and data.CameraAimbotPart ~= "" then
+		State.AimPart = data.CameraAimbotPart
+	elseif data.AimPartMode == "Torso" then
+		State.AimPart = "HumanoidRootPart"
+	end
+	if typeof(data.AutoShootEnabled) == "boolean" then State.AutoShootEnabled = data.AutoShootEnabled end
+	if typeof(data.WallCheckEnabled) == "boolean" then State.WallCheckEnabled = data.WallCheckEnabled end
+	if typeof(data.ShowFovCircle) == "boolean" then State.ShowFovCircle = data.ShowFovCircle end
+	if typeof(data.EspEnabled) == "boolean" then State.EspEnabled = data.EspEnabled end
+	if typeof(data.WeaponEspEnabled) == "boolean" then State.WeaponEspEnabled = data.WeaponEspEnabled end
+	if typeof(data.HideUsernameEnabled) == "boolean" then State.HideUsernameEnabled = data.HideUsernameEnabled end
+	if typeof(data.FpsBoostEnabled) == "boolean" then State.FpsBoostEnabled = data.FpsBoostEnabled end
+	if typeof(data.ZeroHoldPromptsEnabled) == "boolean" then State.ZeroHoldPromptsEnabled = data.ZeroHoldPromptsEnabled end
+	if typeof(data.AutoOpenAndSkip) == "boolean" then Config.AutoOpenAndSkip = data.AutoOpenAndSkip end
+	if typeof(data.FovRadius) == "number" then State.FovRadius = math.clamp(math.floor(data.FovRadius), 30, 800) end
+	if data.SilentAimKey ~= nil then State.SilentAimKey = NameToKeyCode(data.SilentAimKey) end
+	if data.AutoShootKey ~= nil then State.AutoShootKey = NameToKeyCode(data.AutoShootKey) end
+	if typeof(data.FreezeButtonsEnabled) == "boolean" then State.FreezeButtonsEnabled = data.FreezeButtonsEnabled end
+	if typeof(data.ShowSilentAimButton) == "boolean" then State.ShowSilentAimButton = data.ShowSilentAimButton end
+	if typeof(data.ShowWallCheckButton) == "boolean" then State.ShowWallCheckButton = data.ShowWallCheckButton end
+	if typeof(data.ShowAutoShootButton) == "boolean" then State.ShowAutoShootButton = data.ShowAutoShootButton end
+	if typeof(data.ButtonPositions) == "table" then
+		for k, pos in pairs(data.ButtonPositions) do
+			if typeof(pos) == "table" and typeof(pos.y) == "number" then
+				local prev = State.ButtonPositions[tostring(k)] or { rightSide = true, y = 110 }
+				State.ButtonPositions[tostring(k)] = {
+					x = (typeof(pos.x) == "number") and pos.x or prev.x,
+					y = pos.y,
+					rightSide = (typeof(pos.rightSide) == "boolean") and pos.rightSide or (typeof(pos.x) ~= "number"),
+				}
+			end
+		end
+	end
+	if typeof(data.Whitelist) == "table" then
+		for k, v in pairs(data.Whitelist) do
+			if typeof(v) == "table" then
+				State.Whitelist[tostring(k)] = {
+					Name = tostring(v.Name or k),
+					UserId = tonumber(v.UserId) or tonumber(k) or 0,
+				}
+			end
+		end
+	end
+end
+
+LoadConfig()
+getgenv().ARABSPIN_ESP_STOP = not State.WeaponEspEnabled
+
+-- ==========================================
+-- ZERO-HOLD PROMPTS
+-- ==========================================
+local function applyZeroHoldToPrompt(prompt)
+	if not IsCurrentInstance() or not State.ZeroHoldPromptsEnabled then return end
+	if prompt and prompt:IsA("ProximityPrompt") then
+		pcall(function() prompt.HoldDuration = 0 end)
+	end
+end
+
+local function ApplyZeroHoldPromptsPass()
+	if not IsCurrentInstance() or not State.ZeroHoldPromptsEnabled then return end
+	for _, obj in ipairs(workspace:GetDescendants()) do
+		applyZeroHoldToPrompt(obj)
+	end
+end
+
+if State.ZeroHoldPromptsEnabled then
+	ApplyZeroHoldPromptsPass()
+end
+
+workspace.DescendantAdded:Connect(function(obj)
+	if not IsCurrentInstance() or not State.ZeroHoldPromptsEnabled then return end
+	if obj:IsA("ProximityPrompt") then applyZeroHoldToPrompt(obj) end
+end)
+
+ProximityPromptService.PromptShown:Connect(function(prompt)
+	if not IsCurrentInstance() or not State.ZeroHoldPromptsEnabled then return end
+	applyZeroHoldToPrompt(prompt)
+end)
+
+-- ==========================================
+-- HIDE USERNAME & FPS BOOST
+-- ==========================================
+local HiddenGuiOriginals = {}
+local HiddenBillboardOriginals = {}
+local HiddenHumanoidDisplayOriginal = nil
+local FpsBoostSavedParts = {}
+local FpsBoostSavedEmitters = {}
+local FpsBoostSavedTerrain = nil
+
+local function GetHeaderIdentityText()
+	if State.HideUsernameEnabled then return "••••••" end
+	return tostring(LocalPlayer.DisplayName or LocalPlayer.Name or "Player")
+end
+
+local function RefreshHeaderStrip()
+	if UI.SubStripText then
+		pcall(function()
+			UI.SubStripText.Text = string.format(
+				"%s  •  Part: %s  •  FOV: %dpx",
+				GetHeaderIdentityText(),
+				State.AimPart,
+				State.FovRadius
+			)
+		end)
+	end
+	if UI.RefreshSidebarSummary then
+		pcall(UI.RefreshSidebarSummary)
+	end
+end
+
+local function GetTargetPlayerNames()
+	local list = {}
+	local n1 = tostring(LocalPlayer.Name or "")
+	local n2 = tostring(LocalPlayer.DisplayName or "")
+	if n1 ~= "" then table.insert(list, n1) end
+	if n2 ~= "" and n2 ~= n1 then table.insert(list, n2) end
+	return list
+end
+
+local function ContainsPlayerName(str)
+	if type(str) ~= "string" or str == "" then return false end
+	local low = string.lower(str)
+	for _, nm in ipairs(GetTargetPlayerNames()) do
+		if #nm >= 2 and string.find(low, string.lower(nm), 1, true) then
+			return true
+		end
+	end
+	return false
+end
+
+local function MaskUsernameInString(txt)
+	if type(txt) ~= "string" or txt == "" then return txt end
+	local out = txt
+	for _, nm in ipairs(GetTargetPlayerNames()) do
+		if #nm >= 2 then
+			out = string.gsub(out, nm, "••••••")
+			out = string.gsub(out, string.lower(nm), "••••••")
+			out = string.gsub(out, string.upper(nm), "••••••")
+		end
+	end
+	return out
+end
+
+local function ApplyHideUsernameToGuiObject(obj)
+	if not obj or not (obj:IsA("TextLabel") or obj:IsA("TextButton")) then return end
+	if CachedHubGui and obj:IsDescendantOf(CachedHubGui) then return end
+
+	if State.HideUsernameEnabled then
+		local masked = MaskUsernameInString(obj.Text)
+		if masked ~= obj.Text then
+			if HiddenGuiOriginals[obj] == nil then HiddenGuiOriginals[obj] = obj.Text end
+			pcall(function() obj.Text = masked end)
+		end
+	else
+		if HiddenGuiOriginals[obj] ~= nil then
+			local orig = HiddenGuiOriginals[obj]
+			HiddenGuiOriginals[obj] = nil
+			pcall(function() obj.Text = orig end)
+		end
+	end
+end
+
+local function ApplyHideUsernamePass()
+	RefreshHeaderStrip()
+	local char = LocalPlayer.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if hum then
+		if State.HideUsernameEnabled then
+			if HiddenHumanoidDisplayOriginal == nil then HiddenHumanoidDisplayOriginal = hum.DisplayName end
+			pcall(function() hum.DisplayName = "••••••" end)
+		elseif HiddenHumanoidDisplayOriginal ~= nil then
+			local origDisp = HiddenHumanoidDisplayOriginal
+			HiddenHumanoidDisplayOriginal = nil
+			pcall(function() hum.DisplayName = origDisp end)
+		end
+	end
+
+	if State.HideUsernameEnabled then
+		local hrp = char and char:FindFirstChild("HumanoidRootPart")
+		for _, root in ipairs({ workspace, PlayerGui }) do
+			for _, d in ipairs(root:GetDescendants()) do
+				if d:IsA("BillboardGui") then
+					local adorneePos = nil
+					if d.Adornee and d.Adornee:IsA("BasePart") then
+						adorneePos = d.Adornee.Position
+					elseif d.Parent and d.Parent:IsA("BasePart") then
+						adorneePos = d.Parent.Position
+					end
+					local nearChar = hrp and adorneePos and ((adorneePos - hrp.Position).Magnitude <= 14)
+					local hasName = false
+					for _, lbl in ipairs(d:GetDescendants()) do
+						if (lbl:IsA("TextLabel") or lbl:IsA("TextButton")) and ContainsPlayerName(lbl.Text) then
+							hasName = true
+							break
+						end
+					end
+					if hasName or (nearChar and char and d:IsDescendantOf(char)) then
+						if HiddenBillboardOriginals[d] == nil then HiddenBillboardOriginals[d] = d.Enabled end
+						pcall(function() d.Enabled = false end)
+					end
+				end
+			end
+		end
+
+		for _, gui in ipairs(PlayerGui:GetChildren()) do
+			if gui.Name ~= "ArabSpinPvpHubUI" then
+				for _, d in ipairs(gui:GetDescendants()) do
+					if d:IsA("TextLabel") or d:IsA("TextButton") then
+						ApplyHideUsernameToGuiObject(d)
+					end
+				end
+			end
+		end
+	else
+		for bb, wasEnabled in pairs(HiddenBillboardOriginals) do
+			HiddenBillboardOriginals[bb] = nil
+			if bb and bb.Parent then pcall(function() bb.Enabled = wasEnabled end) end
+		end
+		for obj, orig in pairs(HiddenGuiOriginals) do
+			HiddenGuiOriginals[obj] = nil
+			if obj and obj.Parent then pcall(function() obj.Text = orig end) end
+		end
+	end
+end
+
+local function ApplyFpsBoostToPart(part)
+	if not part or not part:IsA("BasePart") then return end
+	if FpsBoostSavedParts[part] == nil then
+		FpsBoostSavedParts[part] = { Material = part.Material, CastShadow = part.CastShadow }
+	end
+	pcall(function()
+		part.Material = Enum.Material.SmoothPlastic
+		part.CastShadow = false
+	end)
+end
+
+local function ApplyFpsBoostToEffect(eff)
+	if not eff then return end
+	if FpsBoostSavedEmitters[eff] == nil then
+		local okE, en = pcall(function() return eff.Enabled end)
+		FpsBoostSavedEmitters[eff] = okE and en or true
+	end
+	pcall(function() eff.Enabled = false end)
+end
+
+local function ApplyFpsBoostPass()
+	if State.FpsBoostEnabled then
+		local terrain = workspace:FindFirstChildOfClass("Terrain")
+		if terrain then
+			if not FpsBoostSavedTerrain then
+				FpsBoostSavedTerrain = {
+					WaterWaveSize = terrain.WaterWaveSize,
+					WaterWaveSpeed = terrain.WaterWaveSpeed,
+					WaterReflectance = terrain.WaterReflectance,
+					WaterTransparency = terrain.WaterTransparency,
+				}
+			end
+			pcall(function()
+				terrain.WaterWaveSize = 0
+				terrain.WaterWaveSpeed = 0
+				terrain.WaterReflectance = 0
+				terrain.WaterTransparency = 1
+			end)
+		end
+
+		for _, d in ipairs(workspace:GetDescendants()) do
+			if d:IsA("BasePart") then
+				ApplyFpsBoostToPart(d)
+			elseif d:IsA("ParticleEmitter") or d:IsA("Trail") or d:IsA("Beam") or d:IsA("Fire") or d:IsA("Smoke") or d:IsA("Sparkles") then
+				ApplyFpsBoostToEffect(d)
+			end
+		end
+	else
+		if FpsBoostSavedTerrain then
+			local terrain = workspace:FindFirstChildOfClass("Terrain")
+			if terrain then
+				local savedT = FpsBoostSavedTerrain
+				pcall(function()
+					terrain.WaterWaveSize = savedT.WaterWaveSize
+					terrain.WaterWaveSpeed = savedT.WaterWaveSpeed
+					terrain.WaterReflectance = savedT.WaterReflectance
+					terrain.WaterTransparency = savedT.WaterTransparency
+				end)
+			end
+			FpsBoostSavedTerrain = nil
+		end
+
+		for part, saved in pairs(FpsBoostSavedParts) do
+			FpsBoostSavedParts[part] = nil
+			if part and part.Parent then
+				pcall(function()
+					part.Material = saved.Material
+					part.CastShadow = saved.CastShadow
+				end)
+			end
+		end
+
+		for eff, wasEnabled in pairs(FpsBoostSavedEmitters) do
+			FpsBoostSavedEmitters[eff] = nil
+			if eff and eff.Parent then pcall(function() eff.Enabled = wasEnabled end) end
+		end
+	end
+end
+
+workspace.DescendantAdded:Connect(function(d)
+	if not IsCurrentInstance() or not State.FpsBoostEnabled then return end
+	if d:IsA("BasePart") then
+		ApplyFpsBoostToPart(d)
+	elseif d:IsA("ParticleEmitter") or d:IsA("Trail") or d:IsA("Beam") or d:IsA("Fire") or d:IsA("Smoke") or d:IsA("Sparkles") then
+		ApplyFpsBoostToEffect(d)
+	end
+end)
+
+-- ==========================================
+-- WHITELIST & CHARACTER HELPERS
+-- ==========================================
+local function IsPlayerWhitelisted(plr)
+	if not plr then return false end
+	if State.Whitelist[tostring(plr.UserId)] then return true end
+	local lowerPlr = string.lower(plr.Name)
+	local lowerDisp = string.lower(plr.DisplayName)
+	for _, entry in pairs(State.Whitelist) do
+		local entryName = string.lower(tostring(entry.Name or ""))
+		if entryName ~= "" and (entryName == lowerPlr or entryName == lowerDisp) then
+			return true
+		end
+	end
+	return false
+end
+
+local function SetWhitelisted(nameStr, userIdNum, addFlag)
+	local cleanName = tostring(nameStr or ""):gsub("^%s+", ""):gsub("%s+$", "")
+	if cleanName == "" and (not userIdNum or userIdNum == 0) then return false end
+	local key = (userIdNum and userIdNum > 0) and tostring(userIdNum) or string.lower(cleanName)
+	if addFlag then
+		State.Whitelist[key] = {
+			Name = cleanName ~= "" and cleanName or key,
+			UserId = tonumber(userIdNum) or 0,
+		}
+	else
+		State.Whitelist[key] = nil
+		local lowerTarget = string.lower(cleanName)
+		for k, entry in pairs(State.Whitelist) do
+			if string.lower(tostring(entry.Name or "")) == lowerTarget
+				or (userIdNum and userIdNum > 0 and tonumber(entry.UserId) == tonumber(userIdNum)) then
+				State.Whitelist[k] = nil
+			end
+		end
+	end
+	SaveConfig()
+	return true
+end
+
+local function GetCharacterParts(plr)
+	local char = (plr or LocalPlayer).Character
+	if not char then return nil end
+	local hrp = char:FindFirstChild("HumanoidRootPart")
+	local humanoid = char:FindFirstChildOfClass("Humanoid")
+	if not hrp or not humanoid or humanoid.Health <= 0 then return nil end
+	return char, hrp, humanoid
+end
+
+-- ==========================================
+-- WEAPON ESP SYSTEM
+-- ==========================================
+local GunFolder = ReplicatedStorage:FindFirstChild("Items") and ReplicatedStorage.Items:FindFirstChild("gun")
+if GunFolder then
+	for _, tmpl in ipairs(GunFolder:GetChildren()) do
+		table.insert(ESP.Templates, {
+			name = tmpl.Name,
+			lower = string.lower(tmpl.Name),
+			attrs = tmpl:GetAttributes(),
+		})
+	end
+end
+
+local function isBlockedGunName(nameStr)
+	local lower = string.lower(tostring(nameStr))
+	if lower == "" then return true end
+	for _, bad in ipairs({
+		"fist", "fists", "hand", "hands", "punch", "melee",
+		"fishing", "rod", "bait", "fish_bait", "spear", "bloodbag", "blood"
+	}) do
+		if string.find(lower, bad, 1, true) then return true end
+	end
+	return false
+end
+
+local function isGunTool(tool)
+	if not tool or not tool:IsA("Tool") then return false end
+	if isBlockedGunName(tool.Name) or isBlockedGunName(tool:GetAttribute("DisplayName")) then return false end
+	if tool:GetAttribute("XXJobTool") == true or tool:GetAttribute("XXJobItem") == true or tool:GetAttribute("DSTool") == true then
+		return false
+	end
+	local ammo = tool:GetAttribute("AmmoType")
+	if type(ammo) == "string" and ammo ~= "" and not isBlockedGunName(ammo) then return true end
+	if tool:GetAttribute("MagSize") ~= nil or tool:GetAttribute("Base_MagSize") ~= nil then return true end
+	return GunFolder and GunFolder:FindFirstChild(tool.Name) ~= nil
+end
+
+local function hasTokenMatch(haystack, needle)
+	if haystack == "" or needle == "" then return false end
+	if haystack == needle then return true end
+	local escaped = string.gsub(needle, "([%^%$%(%)%%%.%[%]%*%+%-%?])", "%%%1")
+	return string.find(haystack, "(^|[^%w])" .. escaped .. "([^%w]|$)") ~= nil
+end
+
+local function matchByMeshes(tool)
+	if #ESP.Templates == 0 then return nil end
+	local meshNames = {}
+	for _, d in ipairs(tool:GetDescendants()) do
+		if d:IsA("BasePart") or d:IsA("JointInstance") or d:IsA("MeshPart") or d:IsA("SpecialMesh") then
+			local n = string.lower(d.Name)
+			if n ~= "" and n ~= "handle" and n ~= "part" and n ~= "mesh" and n ~= "weld" and n ~= "motor6d" then
+				table.insert(meshNames, n)
+			end
+		end
+	end
+	if #meshNames == 0 then return nil end
+	local bestTmpl, bestScore = nil, 0
+	for _, tmpl in ipairs(ESP.Templates) do
+		if #tmpl.lower >= 3 then
+			local hits = 0
+			for _, mName in ipairs(meshNames) do
+				if hasTokenMatch(mName, tmpl.lower) then hits += 1 end
+			end
+			if hits > 0 then
+				local score = (#tmpl.lower * 10) + hits
+				if score > bestScore then
+					bestScore, bestTmpl = score, tmpl.name
+				end
+			end
+		end
+	end
+	return bestTmpl
+end
+
+local function resolveGunName(tool)
+	local rawName = tostring(tool.Name)
+	if GunFolder and GunFolder:FindFirstChild(rawName) then return rawName end
+	local disp = tool:GetAttribute("DisplayName")
+	if type(disp) == "string" and disp ~= "" then
+		if GunFolder and GunFolder:FindFirstChild(disp) then return disp end
+		if not tonumber(rawName) then return disp end
+	end
+	if not tonumber(rawName) then return rawName end
+
+	local cacheKey = table.concat({
+		rawName,
+		tostring(tool:GetAttribute("damage") or ""),
+		tostring(tool:GetAttribute("fire_rate") or ""),
+		tostring(tool:GetAttribute("AmmoType") or ""),
+		tostring(tool:GetAttribute("Base_MagSize") or ""),
+		tostring(tool:GetAttribute("MagSize") or ""),
+		tostring(tool:GetAttribute("accuracy") or ""),
+		tostring(tool:GetAttribute("range") or ""),
+	}, "_")
+
+	if ESP.Cache[cacheKey] then return ESP.Cache[cacheKey] end
+
+	local tAttrs = tool:GetAttributes()
+	local bestName, bestPoints, bestExact = nil, 0, 0
+	for _, tmpl in ipairs(ESP.Templates) do
+		local points, exact = 0, 0
+		for key, w in pairs(ESP.Weights) do
+			if tAttrs[key] ~= nil and tmpl.attrs[key] ~= nil and tAttrs[key] == tmpl.attrs[key] then
+				points += w
+				exact += 1
+			end
+		end
+		if points > bestPoints or (points == bestPoints and exact > bestExact) then
+			bestPoints, bestExact, bestName = points, exact, tmpl.name
+		end
+	end
+
+	if bestName and (bestPoints >= 6 or bestExact >= 3) then
+		ESP.Cache[cacheKey] = bestName
+		return bestName
+	end
+	local meshMatch = matchByMeshes(tool)
+	if meshMatch then
+		ESP.Cache[cacheKey] = meshMatch
+		return meshMatch
+	end
+	if bestName and (bestPoints >= 3 or bestExact >= 2) then
+		ESP.Cache[cacheKey] = bestName
+		return bestName
+	end
+	return "#" .. rawName
+end
+
+local function formatGun(tool, isEquipped)
+	local gunName = (isEquipped and "*" or "") .. resolveGunName(tool)
+	local rounds = tool:GetAttribute("Rounds")
+	local mag = tool:GetAttribute("MagSize")
+	if rounds ~= nil and mag ~= nil then
+		return string.format("%s [%s/%s]", gunName, tostring(rounds), tostring(mag))
+	end
+	return gunName
+end
+
+local function getPlayerLabel(player)
+	local entries, seen = {}, {}
+	local char = player.Character
+	if char then
+		for _, child in ipairs(char:GetChildren()) do
+			if isGunTool(child) and not seen[child] then
+				seen[child] = true
+				table.insert(entries, formatGun(child, true))
+				if #entries >= 3 then break end
+			end
+		end
+	end
+	if #entries < 3 then
+		local backpack = player:FindFirstChildOfClass("Backpack")
+		if backpack then
+			for _, child in ipairs(backpack:GetChildren()) do
+				if isGunTool(child) and not seen[child] then
+					seen[child] = true
+					table.insert(entries, formatGun(child, false))
+					if #entries >= 3 then break end
+				end
+			end
+		end
+	end
+	return table.concat(entries, " | ")
+end
+
+local function getAnchorPart(character)
+	if not character then return nil end
+	return character:FindFirstChild("Head") or character:FindFirstChild("HumanoidRootPart") or character.PrimaryPart
+end
+
+local function getEspContainerParent()
+	return UiParent
+end
+
+local function CleanupDuplicateWeaponEspGuis()
+	if not IsCurrentInstance() then return end
+	local activeGuis = {}
+	for _, entry in pairs(ESP.Weapons) do
+		if entry and entry.Gui then activeGuis[entry.Gui] = true end
+	end
+	for _, container in ipairs({ getEspContainerParent(), PlayerGui }) do
+		if container then
+			for _, obj in ipairs(container:GetChildren()) do
+				if obj:IsA("BillboardGui") and obj.Name == "WeaponESP" and not activeGuis[obj] then
+					pcall(function() obj:Destroy() end)
+				end
+			end
+		end
+	end
+end
+
+CleanupDuplicateWeaponEspGuis()
+
+local function attachESP(player)
+	if not IsCurrentInstance() or player == LocalPlayer then return end
+	if ESP.Weapons[player] then
+		pcall(ESP.Weapons[player].Destroy)
+		ESP.Weapons[player] = nil
+	end
+
+	local connections = {}
+	local function clearConnections()
+		for _, conn in ipairs(connections) do pcall(function() conn:Disconnect() end) end
+		table.clear(connections)
+	end
+
+	local bb = Instance.new("BillboardGui")
+	bb.Name = "WeaponESP"
+	bb.ResetOnSpawn = false
+	bb.MaxDistance = math.huge
+	bb.Size = UDim2.new(0, Config.WeaponEspTagWidth, 0, Config.WeaponEspTagHeight)
+	bb.StudsOffset = Vector3.new(0, Config.WeaponEspBaseOffsetY, 0)
+	bb.AlwaysOnTop = true
+	bb.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	bb.Enabled = false
+	bb.Parent = getEspContainerParent()
+
+	local label = Instance.new("TextLabel")
+	label.Size = UDim2.fromScale(1, 1)
+	label.BackgroundTransparency = 1
+	label.TextColor3 = Color3.fromRGB(255, 220, 80)
+	label.TextStrokeTransparency = 0.2
+	label.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+	label.TextScaled = false
+	label.TextSize = Config.WeaponEspTextSize
+	label.Font = Enum.Font.GothamBold
+	label.Parent = bb
+
+	local function destroyGui()
+		clearConnections()
+		if bb.Parent then pcall(function() bb:Destroy() end) end
+	end
+
+	local hookedTools = {}
+	local function refresh()
+		if not IsCurrentInstance() then destroyGui(); return end
+		if not State.WeaponEspEnabled or not player.Parent then
+			bb.Adornee, bb.Enabled, label.Text = nil, false, ""
+			return
+		end
+		if not bb.Parent then bb.Parent = getEspContainerParent() end
+
+		local char = player.Character
+		local anchor = getAnchorPart(char)
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		if not char or not anchor or not anchor.Parent or (hum and hum.Health <= 0) then
+			bb.Adornee, bb.Enabled, label.Text = nil, false, ""
+			return
+		end
+
+		for _, container in ipairs({ char, player:FindFirstChildOfClass("Backpack") }) do
+			if container then
+				for _, c in ipairs(container:GetChildren()) do
+					if isGunTool(c) and not hookedTools[c] then
+						hookedTools[c] = true
+						table.insert(connections, c:GetAttributeChangedSignal("Rounds"):Connect(refresh))
+						table.insert(connections, c:GetAttributeChangedSignal("MagSize"):Connect(refresh))
+					end
+				end
+			end
+		end
+
+		local text = getPlayerLabel(player)
+		if text == "" then
+			text = "Unarmed"
+			label.TextColor3 = Color3.fromRGB(185, 190, 200)
+		else
+			label.TextColor3 = Color3.fromRGB(255, 220, 80)
+		end
+
+		local _, myHrp = GetCharacterParts(LocalPlayer)
+		local dist = myHrp and (anchor.Position - myHrp.Position).Magnitude or 0
+		bb.MaxDistance = math.huge
+		bb.AlwaysOnTop = true
+		bb.StudsOffset = Vector3.new(0, Config.WeaponEspBaseOffsetY + math.clamp(dist * 0.025, 0, 14), 0)
+		bb.Adornee = anchor
+		label.Text = text
+		bb.Enabled = true
+	end
+
+	local function bindCharacter(char)
+		table.clear(hookedTools)
+		table.insert(connections, char.ChildAdded:Connect(function(child)
+			if child:IsA("Tool") then
+				task.delay(0.05, refresh)
+			elseif child.Name == "Head" or child.Name == "HumanoidRootPart" then
+				refresh()
+			elseif child.Name == "WeaponESP" and child:IsA("BillboardGui") then
+				pcall(function() child:Destroy() end)
+			end
+		end))
+		table.insert(connections, char.ChildRemoved:Connect(refresh))
+		local backpack = player:FindFirstChildOfClass("Backpack")
+		if backpack then
+			table.insert(connections, backpack.ChildAdded:Connect(function() task.delay(0.05, refresh) end))
+			table.insert(connections, backpack.ChildRemoved:Connect(refresh))
+		end
+		refresh()
+	end
+
+	if player.Character then bindCharacter(player.Character) end
+	table.insert(connections, player.CharacterAdded:Connect(function(char)
+		clearConnections()
+		bindCharacter(char)
+	end))
+	table.insert(connections, player.AncestryChanged:Connect(function(_, parent)
+		if not parent then
+			destroyGui()
+			ESP.Weapons[player] = nil
+		end
+	end))
+
+	task.spawn(function()
+		while IsCurrentInstance() and player.Parent and bb.Parent do
+			if State.WeaponEspEnabled then
+				refresh()
+			else
+				bb.Adornee, bb.Enabled, label.Text = nil, false, ""
+			end
+			task.wait(0.45)
+		end
+		destroyGui()
+	end)
+
+	ESP.Weapons[player] = { Gui = bb, Refresh = refresh, Destroy = destroyGui }
+end
+
+local function ClearNewWeaponEspAll()
+	for plr, entry in pairs(ESP.Weapons) do
+		if entry and entry.Destroy then pcall(entry.Destroy) end
+		ESP.Weapons[plr] = nil
+	end
+	if IsCurrentInstance() then
+		for _, container in ipairs({ getEspContainerParent(), PlayerGui }) do
+			if container then
+				for _, guiObj in ipairs(container:GetChildren()) do
+					if guiObj.Name == "WeaponESP" then pcall(function() guiObj:Destroy() end) end
+				end
+			end
+		end
+	end
+end
+
+local function SyncWeaponEspModule()
+	if not IsCurrentInstance() then return end
+	if not State.WeaponEspEnabled then
+		for _, entry in pairs(ESP.Weapons) do
+			if entry and entry.Gui then
+				entry.Gui.Adornee = nil
+				entry.Gui.Enabled = false
+			end
+		end
+		return
+	end
+	getgenv().ARABSPIN_ESP_STOP = false
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p ~= LocalPlayer then
+			local entry = ESP.Weapons[p]
+			if not entry or not entry.Gui or not entry.Gui.Parent then
+				attachESP(p)
+			end
+		end
+	end
+end
+
+for _, p in ipairs(Players:GetPlayers()) do attachESP(p) end
+Players.PlayerAdded:Connect(function(p) if IsCurrentInstance() then attachESP(p) end end)
+Players.PlayerRemoving:Connect(function(p)
+	if ESP.Weapons[p] and ESP.Weapons[p].Destroy then pcall(ESP.Weapons[p].Destroy) end
+	ESP.Weapons[p] = nil
+end)
+
+-- ==========================================
+-- AIM, AUTO-SHOOT & TELEPORT ENGINE
+-- ==========================================
+local function GetAimPartForCharacter(char, hrp)
+	if not char then return hrp end
+	return char:FindFirstChild(State.AimPart) or char:FindFirstChild("Head") or char:FindFirstChild("HumanoidRootPart") or hrp
+end
+
+local function TeleportToCFrame(targetCFrame)
+	if not targetCFrame then return false end
+	local _, hrp, humanoid = GetCharacterParts(LocalPlayer)
+	if not hrp or not humanoid then return false end
+	local wasSeated = humanoid.Sit or (humanoid.SeatPart ~= nil)
+	if humanoid.SeatPart then humanoid.SeatPart = nil end
+	if not humanoid.Sit then humanoid.Sit = true end
+
+	task.wait()
+	hrp.AssemblyLinearVelocity = Vector3.zero
+	hrp.AssemblyAngularVelocity = Vector3.zero
+	hrp.CFrame = targetCFrame
+
+	if not wasSeated then
+		task.delay(Config.SitHoldTime, function()
+			if humanoid and humanoid.Parent and humanoid.Health > 0 then
+				humanoid.Sit = false
+				humanoid:ChangeState(Enum.HumanoidStateType.GettingUp)
+			end
+		end)
+	end
+	return true
+end
+
+local CachedSafeBeacons = nil
+local CachedSafeBeaconsTime = 0
+
+local function GetSafeBeaconTargets()
+	local now = os.clock()
+	if CachedSafeBeacons and (now - CachedSafeBeaconsTime) < 10 then
+		local valid = {}
+		for _, entry in ipairs(CachedSafeBeacons) do
+			if entry.part and entry.part.Parent then table.insert(valid, entry) end
+		end
+		if #valid > 0 then return valid end
+	end
+
+	local targets, seen = {}, {}
+	local searchRoot = workspace:FindFirstChild("Map") or workspace
+	for _, desc in ipairs(searchRoot:GetDescendants()) do
+		if desc.Name == "SafeBeacon" and desc:IsA("Model") then
+			local touchPart = desc:FindFirstChild("TouchPart")
+			if touchPart and touchPart:IsA("BasePart") and not seen[touchPart] then
+				seen[touchPart] = true
+				table.insert(targets, { part = touchPart })
+			end
+		elseif desc.Name == "TouchPart" and desc:IsA("BasePart") and desc.Parent and desc.Parent.Name == "SafeBeacon" and not seen[desc] then
+			seen[desc] = true
+			table.insert(targets, { part = desc })
+		end
+	end
+
+	CachedSafeBeacons = targets
+	CachedSafeBeaconsTime = now
+	return targets
+end
+
+local function GetNearestSafeBeaconTarget(originPos)
+	local targets = GetSafeBeaconTargets()
+	if #targets == 0 then return nil, math.huge end
+	local bestEntry, bestDist = nil, math.huge
+	for _, entry in ipairs(targets) do
+		if entry.part and entry.part.Parent then
+			local dist = (entry.part.Position - originPos).Magnitude
+			if dist < bestDist then
+				bestDist, bestEntry = dist, entry
+			end
+		end
+	end
+	return bestEntry, bestDist
+end
+
+local function TpToNearestSafeBeacon()
+	local _, hrp, hum = GetCharacterParts(LocalPlayer)
+	if not hrp then return false, "No character" end
+	local entry, dist = GetNearestSafeBeaconTarget(hrp.Position)
+	if not entry or not entry.part or not entry.part.Parent then
+		CachedSafeBeaconsTime = 0
+		entry, dist = GetNearestSafeBeaconTarget(hrp.Position)
+		if not entry or not entry.part or not entry.part.Parent then
+			return false, "No SafeBeacon found"
+		end
+	end
+	if hum then hum.Sit = true end
+	hrp.AssemblyLinearVelocity = Vector3.zero
+	hrp.AssemblyAngularVelocity = Vector3.zero
+	hrp.CFrame = entry.part.CFrame
+	if hum then
+		task.wait(0.08)
+		if hum and hum.Parent and hum.Health > 0 then
+			hum.Sit = false
+			hum:ChangeState(Enum.HumanoidStateType.GettingUp)
+		end
+	end
+	return true, string.format("SAFE (%.0fM)", dist)
+end
+
+local function TpBehindPlayer(targetPlayer)
+	if not targetPlayer or targetPlayer == LocalPlayer then return false end
+	local _, targetHrp = GetCharacterParts(targetPlayer)
+	if not targetHrp then return false end
+	local flatLook = Vector3.new(targetHrp.CFrame.LookVector.X, 0, targetHrp.CFrame.LookVector.Z)
+	flatLook = flatLook.Magnitude < 0.01 and Vector3.new(0, 0, 1) or flatLook.Unit
+	local behindPos = targetHrp.Position - (flatLook * Config.BehindPlayerDistance)
+	return TeleportToCFrame(CFrame.lookAt(behindPos, Vector3.new(targetHrp.Position.X, behindPos.Y, targetHrp.Position.Z)))
+end
+
+local function FormatCoords(cf)
+	local p = cf.Position
+	return string.format("%.1f, %.1f, %.1f", p.X, p.Y, p.Z)
+end
+
+local function HookDeathSpotCharacter(char)
+	if not char or not IsCurrentInstance() then return end
+	local hum = char:WaitForChild("Humanoid", 10)
+	local hrp = char:WaitForChild("HumanoidRootPart", 10)
+	if not hum or not hrp then return end
+
+	local lastPosition = hrp.Position
+	local lastCFrame = hrp.CFrame
+	local recordedThisDeath = false
+
+	local trackConn
+	trackConn = RunService.Heartbeat:Connect(function()
+		if not IsCurrentInstance() or not char.Parent or not hrp.Parent then
+			if trackConn then trackConn:Disconnect() end
+			return
+		end
+		if hum.Health > 0 and hrp.Position.Magnitude > 0 then
+			lastPosition = hrp.Position
+			lastCFrame = hrp.CFrame
+		end
+	end)
+
+	local function recordDeath()
+		if recordedThisDeath then return end
+		recordedThisDeath = true
+		if trackConn then trackConn:Disconnect() end
+		local pos = (hrp and hrp.Parent and hrp.Position.Magnitude > 0) and hrp.Position or lastPosition
+		local cf = (hrp and hrp.Parent and hrp.Position.Magnitude > 0) and hrp.CFrame or lastCFrame
+		if cf then
+			State.SavedDeathCFrame = CFrame.new(pos) * (cf - cf.Position)
+			if UI.DeathSpotStatus then
+				UI.DeathSpotStatus.Text = "  " .. FormatCoords(State.SavedDeathCFrame)
+			end
+		end
+	end
+
+	hum.HealthChanged:Connect(function(health)
+		if health <= 0 then recordDeath() end
+	end)
+	hum.Died:Connect(recordDeath)
+end
+
+if LocalPlayer.Character then task.spawn(HookDeathSpotCharacter, LocalPlayer.Character) end
+LocalPlayer.CharacterAdded:Connect(function(char)
+	if IsCurrentInstance() then task.spawn(HookDeathSpotCharacter, char) end
+end)
+
+local function TpToDeathSpot()
+	if not State.SavedDeathCFrame then return false, "No death spot saved" end
+	local ok = TeleportToCFrame(State.SavedDeathCFrame)
+	return ok, ok and ("TP'd to death spot (" .. FormatCoords(State.SavedDeathCFrame) .. ")") or "Failed TP"
+end
+
+local function ResolvePathList(pathList)
+	if type(pathList) ~= "table" then return nil end
+	local cur = game
+	for _, name in ipairs(pathList) do
+		cur = cur and cur:FindFirstChild(name)
+		if not cur then return nil end
+	end
+	return cur
+end
+
+local function GetLocationCFrame(loc)
+	if loc.Path then
+		local inst = ResolvePathList(loc.Path)
+		if inst then
+			if inst:IsA("BasePart") then return inst.CFrame
+			elseif inst:IsA("Model") then return inst:GetPivot() end
+		end
+	end
+	return loc.CFrame * CFrame.new(0, 2.5, 0)
+end
+
+local SharedRaycastParams = RaycastParams.new()
+SharedRaycastParams.FilterType = Enum.RaycastFilterType.Exclude
+SharedRaycastParams.IgnoreWater = true
+
+local function HasLineOfSight(targetWorldPos, targetChar)
+	if not State.WallCheckEnabled then return true end
+	local cam = workspace.CurrentCamera
+	local startPos = cam and cam.CFrame.Position or nil
+	if not startPos then return true end
+	local dir = targetWorldPos - startPos
+	local dist = dir.Magnitude
+	if dist <= 0.5 then return true end
+
+	SharedRaycastParams.FilterDescendantsInstances = LocalPlayer.Character and { LocalPlayer.Character } or {}
+	local result = workspace:Raycast(startPos, dir.Unit * dist, SharedRaycastParams)
+	if not result then return true end
+	return targetChar and result.Instance:IsDescendantOf(targetChar) or false
+end
+
+local function GetAimReferencePoint()
+	local mousePos = UserInputService:GetMouseLocation()
+	if mousePos and mousePos.Magnitude > 0 then return mousePos end
+	local cam = workspace.CurrentCamera
+	return cam and Vector2.new(cam.ViewportSize.X * 0.5, cam.ViewportSize.Y * 0.5) or Vector2.new(500, 500)
+end
+
+local function FindBestTargetInFov()
+	local myChar, myHrp = GetCharacterParts(LocalPlayer)
+	if not myChar or not myHrp then return nil, nil, nil end
+	local cam = workspace.CurrentCamera
+	if not cam then return nil, nil, nil end
+
+	local refPoint = GetAimReferencePoint()
+	local bestPart, bestChar, bestAimPos, bestScreenDist = nil, nil, nil, math.huge
+
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= LocalPlayer and not IsPlayerWhitelisted(plr) then
+			local char, hrp, hum = GetCharacterParts(plr)
+			if char and hrp and hum and hum.Health > 0 then
+				local aimPart = GetAimPartForCharacter(char, hrp)
+				local aimPos = aimPart.Position
+				local screenPos, onScreen = cam:WorldToViewportPoint(aimPos)
+				if onScreen and screenPos.Z > 0 then
+					local sDist = (Vector2.new(screenPos.X, screenPos.Y) - refPoint).Magnitude
+					if (not State.ShowFovCircle or sDist <= State.FovRadius) and sDist <= bestScreenDist then
+						bestScreenDist = sDist
+						bestPart = aimPart
+						bestChar = char
+						bestAimPos = aimPos
+					end
+				end
+			end
+		end
+	end
+
+	if bestPart and bestChar and bestAimPos and not HasLineOfSight(bestAimPos, bestChar) then
+		return nil, nil, nil
+	end
+	return bestPart, bestChar, bestAimPos
+end
+
+local rayModule = ReplicatedStorage:FindFirstChild("XXSpin") and ReplicatedStorage.XXSpin:FindFirstChild("WeaponRayFilter")
+if rayModule and rayModule:IsA("ModuleScript") and typeof(hookfunction) == "function" then
+	local okReq, weaponRayFilter = pcall(require, rayModule)
+	if okReq and type(weaponRayFilter) == "table" and type(weaponRayFilter.cast) == "function" then
+		local oc
+		oc = hookfunction(weaponRayFilter.cast, function(origin, direction, range, raycastParams)
+			if IsCurrentInstance() and State.SilentAimEnabled and typeof(origin) == "Vector3" and not IsPlayerTypingInChatOrBox() then
+				local targetPart, _, aimPos = FindBestTargetInFov()
+				if targetPart and targetPart.Parent and aimPos then
+					local aimVector = aimPos - origin
+					if aimVector.Magnitude > 0.01 then direction = aimVector.Unit end
+				end
+			end
+			return oc(origin, direction, range, raycastParams)
+		end)
+	end
+end
+
+local LastAutoShootClock = 0
+local function TryAutoShoot(targetPart, targetChar)
+	if not IsCurrentInstance() or not State.AutoShootEnabled or IsPlayerTypingInChatOrBox() then return end
+	local now = os.clock()
+	if (now - LastAutoShootClock) < 0.04 then return end
+	local char, _, hum = GetCharacterParts(LocalPlayer)
+	if not char or not hum or hum.Health <= 0 then return end
+	local tool = char:FindFirstChildOfClass("Tool")
+	if not tool then return end
+	local aimPos = nil
+	if not targetPart or not targetChar then
+		targetPart, targetChar, aimPos = FindBestTargetInFov()
+	elseif not aimPos then
+		aimPos = targetPart.Position
+	end
+	if not targetPart or not targetChar or not aimPos or not HasLineOfSight(aimPos, targetChar) then return end
+	LastAutoShootClock = now
+	pcall(function() tool:Activate() end)
+end
+
+-- ==========================================
+-- PLAYER ESP
+-- ==========================================
+local function RemovePlayerEsp(plr)
+	local entry = ESP.Players[plr]
+	if entry then
+		if entry.Highlight then pcall(function() entry.Highlight:Destroy() end) end
+		if entry.Billboard then pcall(function() entry.Billboard:Destroy() end) end
+		ESP.Players[plr] = nil
+	end
+end
+
+local function ClearAllEsp()
+	for plr in pairs(ESP.Players) do RemovePlayerEsp(plr) end
+	ClearNewWeaponEspAll()
+end
+
+local function GetHealthBarColor(ratio)
+	local r = math.clamp(ratio, 0, 1)
+	if r > 0.5 then
+		return Color3.fromRGB(245, 205, 65):Lerp(Color3.fromRGB(70, 225, 115), (r - 0.5) / 0.5)
+	end
+	return Color3.fromRGB(235, 65, 75):Lerp(Color3.fromRGB(245, 205, 65), r / 0.5)
+end
+
+local function EnsurePlayerEsp(plr)
+	if not IsCurrentInstance() or not State.EspEnabled or plr == LocalPlayer then
+		RemovePlayerEsp(plr)
+		return
+	end
+	local char, hrp, hum = GetCharacterParts(plr)
+	if not char or not hrp or not hum or hum.Health <= 0 then
+		RemovePlayerEsp(plr)
+		return
+	end
+	local _, myHrp = GetCharacterParts(LocalPlayer)
+	local distStuds = myHrp and math.floor((hrp.Position - myHrp.Position).Magnitude) or 0
+
+	local entry = ESP.Players[plr]
+	if not entry or not entry.Billboard or not entry.Billboard.Parent or entry.Billboard.Adornee ~= hrp then
+		RemovePlayerEsp(plr)
+		local hl = Instance.new("Highlight")
+		hl.Name = "PvpHub_EspHighlight"
+		hl.Adornee = char
+		hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+		hl.FillTransparency = 0.65
+		hl.OutlineTransparency = 0
+		hl.Parent = UiParent
+
+		local bb = Instance.new("BillboardGui")
+		bb.Name = "PvpHub_EspTag"
+		bb.ResetOnSpawn = false
+		bb.Adornee = hrp
+		bb.Size = UDim2.new(0, 260, 0, 26)
+		bb.StudsOffset = Vector3.new(0, Config.PlayerEspOffsetY, 0)
+		bb.AlwaysOnTop = true
+		bb.MaxDistance = Config.WeaponEspMaxDistance
+		bb.Parent = UiParent
+
+		local nameLbl = Instance.new("TextLabel")
+		nameLbl.Size = UDim2.new(1, 0, 0, 13)
+		nameLbl.BackgroundTransparency = 1
+		nameLbl.Font = Enum.Font.GothamBold
+		nameLbl.TextSize = 11
+		nameLbl.TextStrokeTransparency = 0.2
+		nameLbl.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+		nameLbl.Parent = bb
+
+		local hpBg = Instance.new("Frame")
+		hpBg.Size = UDim2.new(0.6, 0, 0, 5)
+		hpBg.Position = UDim2.new(0.2, 0, 0, 17)
+		hpBg.BackgroundColor3 = Color3.fromRGB(18, 20, 26)
+		hpBg.BackgroundTransparency = 0.15
+		hpBg.BorderSizePixel = 0
+		hpBg.Parent = bb
+		Instance.new("UICorner", hpBg).CornerRadius = UDim.new(1, 0)
+
+		local hpFill = Instance.new("Frame")
+		hpFill.Size = UDim2.new(1, 0, 1, 0)
+		hpFill.BackgroundColor3 = Color3.fromRGB(70, 225, 115)
+		hpFill.BorderSizePixel = 0
+		hpFill.Parent = hpBg
+		Instance.new("UICorner", hpFill).CornerRadius = UDim.new(1, 0)
+
+		entry = { Highlight = hl, Billboard = bb, NameLabel = nameLbl, HpBg = hpBg, HpFill = hpFill }
+		ESP.Players[plr] = entry
+	end
+
+	local isWl = IsPlayerWhitelisted(plr)
+	local accentColor = isWl and Color3.fromRGB(110, 235, 165) or Color3.fromRGB(255, 85, 95)
+	entry.Highlight.Adornee = char
+	entry.Highlight.FillColor = accentColor
+	entry.Highlight.OutlineColor = accentColor
+
+	local hpRatio = math.clamp(hum.Health / math.max(1, hum.MaxHealth), 0, 1)
+	entry.NameLabel.TextColor3 = accentColor
+	entry.NameLabel.Text = string.format("%s%s • %d studs", plr.Name, isWl and " [WL]" or "", distStuds)
+	entry.HpFill.Size = UDim2.new(hpRatio, 0, 1, 0)
+	entry.HpFill.BackgroundColor3 = GetHealthBarColor(hpRatio)
+end
+
+local function RefreshEsp()
+	if not IsCurrentInstance() then return end
+	if not State.EspEnabled then
+		for plr in pairs(ESP.Players) do RemovePlayerEsp(plr) end
+	else
+		for plr in pairs(ESP.Players) do
+			if not plr.Parent then RemovePlayerEsp(plr) end
+		end
+		for _, plr in ipairs(Players:GetPlayers()) do
+			if plr ~= LocalPlayer then EnsurePlayerEsp(plr) end
+		end
+	end
+	SyncWeaponEspModule()
+end
+
+-- ==========================================
+-- NEAREST ATM TELEPORT
+-- ==========================================
+local BlockedNames = { "hood", "strip", "screen", "light", "sign", "wire", "atms" }
+local function IsBlockedName(lowerName)
+	for _, word in ipairs(BlockedNames) do
+		if string.find(lowerName, word, 1, true) then return true end
+	end
+	return false
+end
+
+local function GetInstanceCFrame(inst)
+	if not inst then return nil end
+	if inst:IsA("BasePart") then return inst.CFrame end
+	if inst:IsA("Model") then
+		local ok, cf = pcall(function() return inst:GetPivot() end)
+		if ok and cf then return cf end
+		local part = inst.PrimaryPart or inst:FindFirstChildWhichIsA("BasePart", true)
+		if part then return part.CFrame end
+	end
+	return nil
+end
+
+local function FindAtmSubjectAndCFrame(trigger)
+	local cur, atmModel, fallbackPart = trigger.Parent, nil, nil
+	while cur and cur ~= workspace and cur ~= game do
+		local lower = string.lower(cur.Name)
+		if cur:IsA("BasePart") and not fallbackPart and not IsBlockedName(lower) then fallbackPart = cur end
+		if not IsBlockedName(lower) and (lower == "atm" or string.sub(lower, -3) == "atm") then
+			atmModel = cur
+			break
+		end
+		cur = cur.Parent
+	end
+	local target = atmModel or fallbackPart or trigger.Parent
+	local cf = GetInstanceCFrame(target)
+	if not cf then
+		local ancPart = trigger:FindFirstAncestorWhichIsA("BasePart")
+		if ancPart then cf, target = ancPart.CFrame, target or ancPart end
+	end
+	if not cf then return nil end
+	return {
+		Label = target and target.Name or "ATM",
+		CFrame = cf,
+		TriggerCFrame = trigger:IsA("ProximityPrompt") and trigger.Parent and trigger.Parent:IsA("BasePart") and trigger.Parent.CFrame or nil,
+		Path = target and target:GetFullName() or trigger:GetFullName(),
+	}
+end
+
+local function IsLikelyAtmTrigger(trigger, atmEntry)
+	if not atmEntry then return false end
+	local trigName = string.lower(trigger.Name)
+	local actText = trigger:IsA("ProximityPrompt") and string.lower(tostring(trigger.ActionText or "")) or ""
+	local objText = trigger:IsA("ProximityPrompt") and string.lower(tostring(trigger.ObjectText or "")) or ""
+	local pathLower = string.lower(atmEntry.Path)
+	if IsBlockedName(trigName) then return false end
+	local hasAtm = string.find(pathLower, "atm", 1, true) ~= nil
+		or string.find(trigName, "atm", 1, true) ~= nil
+		or string.find(actText, "atm", 1, true) ~= nil
+		or string.find(objText, "atm", 1, true) ~= nil
+	if not hasAtm then return false end
+	if Config.RequireAtmKeywordOnPrompt and trigger:IsA("ProximityPrompt") then
+		local combined = trigName .. " " .. actText .. " " .. objText
+		if not (string.find(combined, "atm", 1, true) or string.find(combined, "bank", 1, true)) then return false end
+	end
+	return true
+end
+
+local CachedAtms = nil
+local CachedAtmsTime = 0
+
+local function GetInteractableAtms(forceRefresh)
+	local now = os.clock()
+	if not forceRefresh and CachedAtms and (now - CachedAtmsTime) < 15 then return CachedAtms end
+	local searchRoot = workspace:FindFirstChild("Map") or workspace
+	local results, seenPos = {}, {}
+	for _, desc in ipairs(searchRoot:GetDescendants()) do
+		if (desc:IsA("ProximityPrompt") and desc.Enabled) or desc:IsA("ClickDetector") then
+			local entry = FindAtmSubjectAndCFrame(desc)
+			if entry and IsLikelyAtmTrigger(desc, entry) then
+				local posKey = string.format("%.1f_%.1f_%.1f", entry.CFrame.Position.X, entry.CFrame.Position.Y, entry.CFrame.Position.Z)
+				if not seenPos[posKey] then
+					seenPos[posKey] = true
+					table.insert(results, entry)
+				end
+			end
+		end
+	end
+	CachedAtms = results
+	CachedAtmsTime = now
+	return results
+end
+
+local function GetNearestAtmTarget(originPos)
+	local best, bestDist = nil, math.huge
+	for _, atm in ipairs(GetInteractableAtms(false)) do
+		local dist = (atm.CFrame.Position - originPos).Magnitude
+		if dist < bestDist then bestDist, best = dist, atm end
+	end
+	if not best then
+		for _, atm in ipairs(GetInteractableAtms(true)) do
+			local dist = (atm.CFrame.Position - originPos).Magnitude
+			if dist < bestDist then bestDist, best = dist, atm end
+		end
+	end
+	return best, bestDist
+end
+
+local function TpToNearestAtm()
+	local _, hrp, hum = GetCharacterParts(LocalPlayer)
+	if not hrp then return false, "No character" end
+	local best, dist = GetNearestAtmTarget(hrp.Position)
+	if not best then return false, "No ATM found" end
+	local targetCf = best.TriggerCFrame or best.CFrame
+	if hum then hum.Sit = true end
+	hrp.AssemblyLinearVelocity = Vector3.zero
+	hrp.AssemblyAngularVelocity = Vector3.zero
+	hrp.CFrame = targetCf
+	if hum then
+		task.wait(0.08)
+		if hum and hum.Parent and hum.Health > 0 then
+			hum.Sit = false
+			hum:ChangeState(Enum.HumanoidStateType.GettingUp)
+		end
+	end
+	return true, string.format("ATM (%.0fM)", dist)
+end
+
+-- ==========================================
+-- CRATE AUTO BUY & SKIP
+-- ==========================================
+local CachedCrateContainer = nil
+
+local function GetCrateScanRoots()
+	local roots = { PlayerGui }
+	if CoreGui then table.insert(roots, CoreGui) end
+	if gethui then
+		local okH, h = pcall(gethui)
+		if okH and h then table.insert(roots, h) end
+	end
+	return roots
+end
+
+local function FindCrateContainer()
+	if CachedCrateContainer and CachedCrateContainer.Parent then return CachedCrateContainer end
+	for _, root in ipairs(GetCrateScanRoots()) do
+		for _, child in ipairs(root:GetChildren()) do
+			if child.Name ~= "ArabSpinPvpHubUI" and (child:IsA("ScreenGui") or child:IsA("Frame")) then
+				for _, desc in ipairs(child:GetDescendants()) do
+					if desc:IsA("TextLabel") or desc:IsA("TextButton") then
+						local t = string.lower(string.gsub(tostring(desc.Text or ""), "^%s*(.-)%s*$", "%1"))
+						if t == "skip" or t == "buy" then
+							CachedCrateContainer = child
+							return child
+						end
+					end
+				end
+			end
+		end
+	end
+	return nil
+end
+
+local function IsCrateTargetVisible(obj)
+	if not obj or not obj:IsA("GuiObject") then return false end
+	local cur = obj
+	while cur and cur ~= game do
+		if cur:IsA("ScreenGui") then
+			if cur.Enabled == false then return false end
+		elseif cur:IsA("GuiObject") then
+			if cur.Visible == false then return false end
+		end
+		cur = cur.Parent
+	end
+	local pos, size = obj.AbsolutePosition, obj.AbsoluteSize
+	if size.X <= 4 or size.Y <= 4 then return false end
+	local vp = workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize or Vector2.new(1920, 1080)
+	local cx, cy = pos.X + (size.X * 0.5), pos.Y + (size.Y * 0.5)
+	return not (cx < 0 or cy < 0 or cx > vp.X or cy > vp.Y)
+end
+
+local function PressCrateElement(el)
+	if not el then return false end
+	local fired = false
+	if el:IsA("GuiButton") then
+		if firesignal then
+			pcall(function() firesignal(el.MouseButton1Click); firesignal(el.Activated) end)
+			fired = true
+		end
+		if getconnections then
+			for _, ev in ipairs({ el.MouseButton1Click, el.MouseButton1Down, el.Activated }) do
+				if ev then
+					for _, conn in ipairs(getconnections(ev)) do pcall(function() conn:Fire() end); fired = true end
+				end
+			end
+		end
+	end
+	local cx = el.AbsolutePosition.X + (el.AbsoluteSize.X * 0.5)
+	local cy = el.AbsolutePosition.Y + (el.AbsoluteSize.Y * 0.5)
+	if cx > 0 and cy > 0 then
+		pcall(function()
+			VirtualInputManager:SendMouseMoveEvent(cx, cy, game)
+			VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, true, game, 0)
+			task.wait(0.02)
+			VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, false, game, 0)
+		end)
+		fired = true
+	end
+	return fired
+end
+
+local function FastPressCrate(el)
+	if not el then return false end
+	if el:IsA("GuiButton") then
+		if firesignal then
+			local ok = pcall(function() firesignal(el.MouseButton1Click); firesignal(el.Activated) end)
+			if ok then return true end
+		end
+		if getconnections then
+			local fired = false
+			for _, ev in ipairs({ el.MouseButton1Click, el.Activated }) do
+				if ev then
+					for _, conn in ipairs(getconnections(ev)) do pcall(function() conn:Fire() end); fired = true end
+				end
+			end
+			if fired then return true end
+		end
+	end
+	return PressCrateElement(el)
+end
+
+local function FindCrateTargetsFast()
+	local skipTarget, buyTarget
+	local container = FindCrateContainer()
+	if not container then return nil, nil end
+
+	for _, desc in ipairs(container:GetDescendants()) do
+		if (desc:IsA("TextButton") or desc:IsA("TextLabel")) and IsCrateTargetVisible(desc) then
+			local txt = string.lower(string.gsub(tostring(desc.Text or ""), "^%s*(.-)%s*$", "%1"))
+			if txt == "skip" and not skipTarget then
+				skipTarget = desc:IsA("GuiButton") and desc or (desc.Parent and desc.Parent:IsA("GuiObject") and desc.Parent or desc)
+			elseif txt == "buy" and not buyTarget then
+				buyTarget = (not desc:IsA("GuiButton") and desc.Parent and desc.Parent:IsA("GuiObject")) and desc.Parent or desc
+			end
+			if skipTarget and buyTarget then break end
+		end
+	end
+
+	if not skipTarget and not buyTarget then CachedCrateContainer = nil end
+	return skipTarget, buyTarget
+end
+
+local function StepInstantCrate()
+	local now = os.clock()
+	local skipBtn, buyBtn = FindCrateTargetsFast()
+	if skipBtn and (now - State.Crate.LastSkipClock) >= Config.PerRoleCooldown and FastPressCrate(skipBtn) then
+		State.Crate.LastSkipClock = now
+		State.Crate.SkipCount += 1
+		State.Crate.LastAction = string.format("Buy:%d | Skip:%d (Skip)", State.Crate.BuyCount, State.Crate.SkipCount)
+		RefreshHeaderStrip()
+		return
+	end
+	if buyBtn and (now - State.Crate.LastBuyClock) >= Config.PerRoleCooldown and FastPressCrate(buyBtn) then
+		State.Crate.LastBuyClock = now
+		State.Crate.BuyCount += 1
+		State.Crate.LastAction = string.format("Buy:%d | Skip:%d (Buy)", State.Crate.BuyCount, State.Crate.SkipCount)
+		RefreshHeaderStrip()
+	end
+end
+
+-- ==========================================
+-- MERGED SIDEBAR + PANE UI (MOBILE SCALING)
+-- ==========================================
+local Palette = {
+	WindowBg     = Color3.fromRGB(22, 23, 25),
+	SidebarBg    = Color3.fromRGB(17, 18, 20),
+	CardBg       = Color3.fromRGB(36, 38, 42),
+	CardInnerBg  = Color3.fromRGB(24, 26, 29),
+	NavActiveBg  = Color3.fromRGB(48, 50, 56),
+	TextLight    = Color3.fromRGB(242, 244, 247),
+	TextMuted    = Color3.fromRGB(165, 169, 176),
+	TextDim      = Color3.fromRGB(130, 134, 140),
+	AccentIndigo = Color3.fromRGB(122, 134, 245),
+	AccentBlue   = Color3.fromRGB(56, 96, 152),
+	AccentGreen  = Color3.fromRGB(45, 130, 108),
+	AccentRed    = Color3.fromRGB(156, 52, 58),
+	BtnGreen     = Color3.fromRGB(42, 148, 86),
+	BtnRed       = Color3.fromRGB(176, 48, 56),
+}
+
+local function FormatBind(kc)
+	return kc and ("Key: " .. kc.Name) or "Key: NONE"
+end
+
+local oldGui = UiParent:FindFirstChild("ArabSpinPvpHubUI")
+if oldGui then pcall(function() oldGui:Destroy() end) end
+local oldPlayerGui = PlayerGui:FindFirstChild("ArabSpinPvpHubUI")
+if oldPlayerGui then pcall(function() oldPlayerGui:Destroy() end) end
+
+local uiOk, uiErr = pcall(function()
+	local isMobile, initVp = DetectMobileLayout()
+	IsMobile = isMobile
+
+	local function ComputeWindowGeometry(vpSize, mobileMode)
+		local pad = mobileMode and 12 or 24
+		local availW = math.max(280, vpSize.X - pad)
+		local availH = math.max(220, vpSize.Y - pad)
+		if mobileMode then
+			return math.floor(math.clamp(availW, 300, 540)), math.floor(math.clamp(availH, 225, 340))
+		else
+			return math.floor(math.clamp(availW, 440, 620)), math.floor(math.clamp(availH, 290, 400))
+		end
+	end
+
+	local WIN_W, WIN_H = ComputeWindowGeometry(initVp, isMobile)
+	local SIDEBAR_W = isMobile and 104 or 124
+
+	local ScreenGui = Instance.new("ScreenGui")
+	ScreenGui.Name = "ArabSpinPvpHubUI"
+	ScreenGui.ResetOnSpawn = false
+	ScreenGui.DisplayOrder = 2147483647
+	ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	ScreenGui.IgnoreGuiInset = true
+	ScreenGui.Parent = UiParent
+	CachedHubGui = ScreenGui
+
+	local floatingLayer = Instance.new("Frame")
+	floatingLayer.Name = "FloatingButtonsLayer"
+	floatingLayer.Size = UDim2.fromScale(1, 1)
+	floatingLayer.BackgroundTransparency = 1
+	floatingLayer.ZIndex = 200
+	floatingLayer.Parent = ScreenGui
+
+	local fovRing = Instance.new("Frame")
+	fovRing.Name = "FovRing"
+	fovRing.AnchorPoint = Vector2.new(0.5, 0.5)
+	fovRing.Position = UDim2.new(0.5, 0, 0.5, 0)
+	fovRing.Size = UDim2.new(0, State.FovRadius * 2, 0, State.FovRadius * 2)
+	fovRing.BackgroundTransparency = 1
+	fovRing.Visible = State.ShowFovCircle
+	fovRing.ZIndex = 10
+	fovRing.Parent = ScreenGui
+	Instance.new("UICorner", fovRing).CornerRadius = UDim.new(1, 0)
+	local fovStroke = Instance.new("UIStroke")
+	fovStroke.Color = Palette.AccentIndigo
+	fovStroke.Thickness = 1.6
+	fovStroke.Transparency = 0.25
+	fovStroke.Parent = fovRing
+
+	local window = Instance.new("Frame")
+	window.Name = "MainWindow"
+	window.Size = UDim2.new(0, WIN_W, 0, WIN_H)
+	window.Position = UDim2.new(0.5, -WIN_W * 0.5, 0.5, -WIN_H * 0.5)
+	window.BackgroundColor3 = Palette.WindowBg
+	window.BackgroundTransparency = 0.24
+	window.ClipsDescendants = true
+	window.BorderSizePixel = 0
+	window.ZIndex = 500
+	window.Parent = ScreenGui
+	Instance.new("UICorner", window).CornerRadius = UDim.new(0, 10)
+
+	local menuBgImage = Instance.new("ImageLabel")
+	menuBgImage.Name = "MenuBackgroundImage"
+	menuBgImage.Size = UDim2.new(1, 0, 1, 0)
+	menuBgImage.BackgroundTransparency = 1
+	menuBgImage.Image = tostring(Config.MenuBackgroundAssetId or "")
+	menuBgImage.ImageTransparency = tonumber(Config.MenuBackgroundTransparency) or 0
+	menuBgImage.ScaleType = Enum.ScaleType.Crop
+	menuBgImage.ZIndex = 0
+	menuBgImage.Parent = window
+	Instance.new("UICorner", menuBgImage).CornerRadius = UDim.new(0, 10)
+
+	local winStroke = Instance.new("UIStroke")
+	winStroke.Color = Color3.fromRGB(255, 255, 255)
+	winStroke.Transparency = 0.9
+	winStroke.Thickness = 1
+	winStroke.Parent = window
+
+	local sidebar = Instance.new("Frame")
+	sidebar.Name = "Sidebar"
+	sidebar.Size = UDim2.new(0, SIDEBAR_W, 1, 0)
+	sidebar.BackgroundColor3 = Palette.SidebarBg
+	sidebar.BackgroundTransparency = 0.35
+	sidebar.BorderSizePixel = 0
+	sidebar.ZIndex = 2
+	sidebar.Parent = window
+	Instance.new("UICorner", sidebar).CornerRadius = UDim.new(0, 10)
+
+	local dotsRow = Instance.new("Frame")
+	dotsRow.Size = UDim2.new(1, 0, 0, 26)
+	dotsRow.BackgroundTransparency = 1
+	dotsRow.ZIndex = 3
+	dotsRow.Parent = sidebar
+
+	local function MakeDot(xOff, color, fn)
+		local d = Instance.new("TextButton")
+		d.Size = UDim2.new(0, 10, 0, 10)
+		d.Position = UDim2.new(0, xOff, 0.5, -5)
+		d.BackgroundColor3 = color
+		d.Text = ""
+		d.AutoButtonColor = true
+		d.BorderSizePixel = 0
+		d.ZIndex = 4
+		d.Parent = dotsRow
+		Instance.new("UICorner", d).CornerRadius = UDim.new(1, 0)
+		if fn then d.MouseButton1Click:Connect(fn) end
+		return d
+	end
+
+	local contentPane = Instance.new("Frame")
+	contentPane.Name = "ContentPane"
+	contentPane.Size = UDim2.new(1, -(SIDEBAR_W + 1), 1, 0)
+	contentPane.Position = UDim2.new(0, SIDEBAR_W + 1, 0, 0)
+	contentPane.BackgroundTransparency = 1
+	contentPane.ZIndex = 2
+	contentPane.Parent = window
+
+	local divider = Instance.new("Frame")
+	divider.Size = UDim2.new(0, 1, 1, 0)
+	divider.Position = UDim2.new(0, SIDEBAR_W, 0, 0)
+	divider.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+	divider.BackgroundTransparency = 0.9
+	divider.BorderSizePixel = 0
+	divider.ZIndex = 2
+	divider.Parent = window
+
+	MakeDot(11, Color3.fromRGB(255, 95, 86), function()
+		State.SilentAimEnabled = false
+		State.AutoShootEnabled = false
+		State.EspEnabled = false
+		State.WeaponEspEnabled = false
+		Config.AutoOpenAndSkip = false
+		ClearAllEsp()
+		ScreenGui:Destroy()
+	end)
+
+	MakeDot(26, Color3.fromRGB(255, 189, 46), function()
+		State.Collapsed = not State.Collapsed
+		contentPane.Visible = not State.Collapsed
+		divider.Visible = not State.Collapsed
+		for _, child in ipairs(sidebar:GetChildren()) do
+			if child ~= dotsRow and child:IsA("GuiObject") then
+				child.Visible = not State.Collapsed
+			end
+		end
+		window.Size = State.Collapsed and UDim2.new(0, 168, 0, 28) or UDim2.new(0, WIN_W, 0, WIN_H)
+	end)
+
+	MakeDot(41, Color3.fromRGB(39, 201, 63), function()
+		State.Collapsed = false
+		contentPane.Visible = true
+		divider.Visible = true
+		for _, child in ipairs(sidebar:GetChildren()) do
+			if child:IsA("GuiObject") then child.Visible = true end
+		end
+		window.Size = UDim2.new(0, WIN_W, 0, WIN_H)
+		window.Position = UDim2.new(0.5, -WIN_W * 0.5, 0.5, -WIN_H * 0.5)
+	end)
+
+	local navHeader = Instance.new("TextLabel")
+	navHeader.Size = UDim2.new(1, -14, 0, 14)
+	navHeader.Position = UDim2.new(0, 10, 0, 28)
+	navHeader.BackgroundTransparency = 1
+	navHeader.Font = Enum.Font.GothamBold
+	navHeader.TextSize = 9
+	navHeader.TextXAlignment = Enum.TextXAlignment.Left
+	navHeader.TextColor3 = Palette.TextDim
+	navHeader.ZIndex = 3
+	navHeader.Text = "PVP MENU"
+	navHeader.Parent = sidebar
+
+	local TABS = {
+		{ id = "PVP",     label = "PvP" },
+		{ id = "BUTTONS", label = "Buttons" },
+		{ id = "TP",      label = "Teleports" },
+		{ id = "CRATE",   label = "Crates" },
+		{ id = "ESP",     label = "ESP" },
+		{ id = "CONFIG",  label = "Config" },
+	}
+
+	local navButtons = {}
+	local pages = {}
+
+	local function SetActiveTab(tabId)
+		for id, pg in pairs(pages) do
+			pg.Visible = (id == tabId)
+		end
+		for id, btn in pairs(navButtons) do
+			local active = (id == tabId)
+			btn.BackgroundTransparency = active and 0.35 or 1
+			btn.TextColor3 = active and Palette.TextLight or Palette.TextMuted
+		end
+		if UI.PageTitle then
+			for _, t in ipairs(TABS) do
+				if t.id == tabId then
+					UI.PageTitle.Text = t.label
+					break
+				end
+			end
+		end
+	end
+
+	local tabStep = isMobile and 19 or 21
+	for i, tab in ipairs(TABS) do
+		local btn = Instance.new("TextButton")
+		btn.Name = "Nav_" .. tab.id
+		btn.Size = UDim2.new(1, -12, 0, isMobile and 17 or 19)
+		btn.Position = UDim2.new(0, 6, 0, 42 + ((i - 1) * tabStep))
+		btn.BackgroundColor3 = Palette.NavActiveBg
+		btn.BackgroundTransparency = (i == 1) and 0.35 or 1
+		btn.BorderSizePixel = 0
+		btn.Font = Enum.Font.GothamMedium
+		btn.TextSize = isMobile and 9 or 10
+		btn.TextXAlignment = Enum.TextXAlignment.Left
+		btn.TextColor3 = (i == 1) and Palette.TextLight or Palette.TextMuted
+		btn.ZIndex = 3
+		btn.Text = "  " .. tab.label
+		btn.Parent = sidebar
+		Instance.new("UICorner", btn).CornerRadius = UDim.new(1, 0)
+		btn.MouseButton1Click:Connect(function() SetActiveTab(tab.id) end)
+		navButtons[tab.id] = btn
+	end
+
+	local statusHeaderY = 42 + (#TABS * tabStep) + 6
+	local sideActiveLbl = Instance.new("TextLabel")
+	sideActiveLbl.Size = UDim2.new(1, -14, 0, 14)
+	sideActiveLbl.Position = UDim2.new(0, 10, 0, statusHeaderY)
+	sideActiveLbl.BackgroundTransparency = 1
+	sideActiveLbl.Font = Enum.Font.GothamBold
+	sideActiveLbl.TextSize = 9
+	sideActiveLbl.TextXAlignment = Enum.TextXAlignment.Left
+	sideActiveLbl.TextColor3 = Palette.TextDim
+	sideActiveLbl.ZIndex = 3
+	sideActiveLbl.Text = "ACTIVE PVP"
+	sideActiveLbl.Parent = sidebar
+
+	local sideActiveBody = Instance.new("TextLabel")
+	sideActiveBody.Size = UDim2.new(1, -14, 1, -(statusHeaderY + 18))
+	sideActiveBody.Position = UDim2.new(0, 10, 0, statusHeaderY + 15)
+	sideActiveBody.BackgroundTransparency = 1
+	sideActiveBody.Font = Enum.Font.Gotham
+	sideActiveBody.TextSize = 9
+	sideActiveBody.TextWrapped = true
+	sideActiveBody.TextXAlignment = Enum.TextXAlignment.Left
+	sideActiveBody.TextYAlignment = Enum.TextYAlignment.Top
+	sideActiveBody.TextColor3 = Palette.TextMuted
+	sideActiveBody.ZIndex = 3
+	sideActiveBody.Text = ""
+	sideActiveBody.Parent = sidebar
+
+	UI.RefreshSidebarSummary = function()
+		local lines = {}
+		if State.SilentAimEnabled then table.insert(lines, "• Silent Aim (" .. State.AimPart .. ")") end
+		if State.AutoShootEnabled then table.insert(lines, "• Auto Shoot") end
+		if State.EspEnabled then table.insert(lines, "• Player ESP") end
+		if State.WeaponEspEnabled then table.insert(lines, "• Weapon ESP") end
+		if Config.AutoOpenAndSkip then table.insert(lines, "• Auto Crate") end
+		sideActiveBody.Text = (#lines > 0) and table.concat(lines, "\n") or "All off"
+	end
+
+	local topBar = Instance.new("Frame")
+	topBar.Size = UDim2.new(1, -16, 0, 34)
+	topBar.Position = UDim2.new(0, 8, 0, 4)
+	topBar.BackgroundTransparency = 1
+	topBar.ZIndex = 3
+	topBar.Parent = contentPane
+
+	local pageTitle = Instance.new("TextLabel")
+	pageTitle.Size = UDim2.new(0.42, 0, 1, 0)
+	pageTitle.Position = UDim2.new(0, 2, 0, 0)
+	pageTitle.BackgroundTransparency = 1
+	pageTitle.Font = Enum.Font.GothamBold
+	pageTitle.TextSize = isMobile and 12.5 or 14
+	pageTitle.TextXAlignment = Enum.TextXAlignment.Left
+	pageTitle.TextColor3 = Palette.TextLight
+	pageTitle.ZIndex = 3
+	pageTitle.Text = "PvP"
+	pageTitle.Parent = topBar
+	UI.PageTitle = pageTitle
+
+	UI.SubStripText = Instance.new("TextLabel")
+	UI.SubStripText.Size = UDim2.new(0.58, -4, 1, 0)
+	UI.SubStripText.Position = UDim2.new(0.42, 4, 0, 0)
+	UI.SubStripText.BackgroundTransparency = 1
+	UI.SubStripText.Font = Enum.Font.Gotham
+	UI.SubStripText.TextSize = isMobile and 8.5 or 9.5
+	UI.SubStripText.TextXAlignment = Enum.TextXAlignment.Right
+	UI.SubStripText.TextTruncate = Enum.TextTruncate.AtEnd
+	UI.SubStripText.TextColor3 = Palette.TextMuted
+	UI.SubStripText.ZIndex = 3
+	UI.SubStripText.Text = ""
+	UI.SubStripText.Parent = topBar
+
+	local pageHost = Instance.new("Frame")
+	pageHost.Size = UDim2.new(1, 0, 1, -40)
+	pageHost.Position = UDim2.new(0, 0, 0, 40)
+	pageHost.BackgroundTransparency = 1
+	pageHost.ZIndex = 2
+	pageHost.Parent = contentPane
+
+	local function MakePage(name)
+		local sf = Instance.new("ScrollingFrame")
+		sf.Name = name
+		sf.Size = UDim2.new(1, 0, 1, 0)
+		sf.BackgroundTransparency = 1
+		sf.BorderSizePixel = 0
+		sf.ScrollBarThickness = isMobile and 3 or 4
+		sf.ScrollBarImageColor3 = Palette.TextMuted
+		sf.Visible = false
+		sf.ZIndex = 3
+		sf.Parent = pageHost
+
+		local pad = Instance.new("UIPadding")
+		pad.PaddingTop = UDim.new(0, 2)
+		pad.PaddingBottom = UDim.new(0, 12)
+		pad.PaddingLeft = UDim.new(0, 10)
+		pad.PaddingRight = UDim.new(0, 10)
+		pad.Parent = sf
+
+		local layout = Instance.new("UIListLayout")
+		layout.SortOrder = Enum.SortOrder.LayoutOrder
+		layout.Padding = UDim.new(0, 6)
+		layout.Parent = sf
+
+		layout:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function()
+			sf.CanvasSize = UDim2.new(0, 0, 0, layout.AbsoluteContentSize.Y + 18)
+		end)
+		return sf
+	end
+
+	local function StyleCard(frame)
+		frame.BackgroundColor3 = Palette.CardBg
+		frame.BackgroundTransparency = 0.42
+		frame.BorderSizePixel = 0
+		frame.ZIndex = 4
+		Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 10)
+		local st = Instance.new("UIStroke")
+		st.Color = Color3.fromRGB(255, 255, 255)
+		st.Transparency = 0.94
+		st.Thickness = 1
+		st.Parent = frame
+	end
+
+	local function MakeSwitchCard(parent, title, desc, defaultOn, bindKc, order, onToggle, onBindClick)
+		local card = Instance.new("Frame")
+		card.LayoutOrder = order or 1
+		card.Size = UDim2.new(1, 0, 0, isMobile and 48 or 52)
+		card.Parent = parent
+		StyleCard(card)
+
+		local tLbl = Instance.new("TextLabel")
+		tLbl.Size = UDim2.new(1, -150, 0, 16)
+		tLbl.Position = UDim2.new(0, 10, 0, 7)
+		tLbl.BackgroundTransparency = 1
+		tLbl.Font = Enum.Font.GothamBold
+		tLbl.TextSize = isMobile and 10.5 or 11.5
+		tLbl.TextXAlignment = Enum.TextXAlignment.Left
+		tLbl.TextTruncate = Enum.TextTruncate.AtEnd
+		tLbl.TextColor3 = Palette.TextLight
+		tLbl.ZIndex = 5
+		tLbl.Text = title
+		tLbl.Parent = card
+
+		local dLbl = Instance.new("TextLabel")
+		dLbl.Size = UDim2.new(1, -150, 0, 15)
+		dLbl.Position = UDim2.new(0, 10, 0, 25)
+		dLbl.BackgroundTransparency = 1
+		dLbl.Font = Enum.Font.Gotham
+		dLbl.TextSize = isMobile and 8.5 or 9.5
+		dLbl.TextXAlignment = Enum.TextXAlignment.Left
+		dLbl.TextTruncate = Enum.TextTruncate.AtEnd
+		dLbl.TextColor3 = Palette.TextMuted
+		dLbl.ZIndex = 5
+		dLbl.Text = desc or ""
+		dLbl.Parent = card
+
+		local bindBtn = nil
+		if not isMobile and onBindClick then
+			bindBtn = Instance.new("TextButton")
+			bindBtn.Size = UDim2.new(0, 78, 0, 20)
+			bindBtn.Position = UDim2.new(1, -128, 0.5, -10)
+			bindBtn.BackgroundColor3 = Palette.CardInnerBg
+			bindBtn.BorderSizePixel = 0
+			bindBtn.Font = Enum.Font.GothamBold
+			bindBtn.TextSize = 9
+			bindBtn.TextColor3 = Palette.TextLight
+			bindBtn.ZIndex = 5
+			bindBtn.Text = FormatBind(bindKc)
+			bindBtn.Parent = card
+			Instance.new("UICorner", bindBtn).CornerRadius = UDim.new(1, 0)
+			bindBtn.MouseButton1Click:Connect(function() onBindClick(bindBtn) end)
+		end
+
+		local track = Instance.new("TextButton")
+		track.Size = UDim2.new(0, 38, 0, 20)
+		track.Position = UDim2.new(1, -46, 0.5, -10)
+		track.BorderSizePixel = 0
+		track.Text = ""
+		track.AutoButtonColor = false
+		track.ZIndex = 5
+		track.Parent = card
+		Instance.new("UICorner", track).CornerRadius = UDim.new(1, 0)
+
+		local knob = Instance.new("Frame")
+		knob.Size = UDim2.new(0, 14, 0, 14)
+		knob.BackgroundColor3 = Palette.TextLight
+		knob.BorderSizePixel = 0
+		knob.ZIndex = 6
+		knob.Parent = track
+		Instance.new("UICorner", knob).CornerRadius = UDim.new(1, 0)
+
+		local function SetVis(on)
+			local isOn = (on == true)
+			track.BackgroundColor3 = isOn and Palette.AccentIndigo or Palette.CardInnerBg
+			knob.Position = isOn and UDim2.new(1, -17, 0.5, -7) or UDim2.new(0, 3, 0.5, -7)
+		end
+		SetVis(defaultOn)
+
+		track.MouseButton1Click:Connect(function()
+			if onToggle then onToggle() end
+		end)
+
+		return card, SetVis, bindBtn
+	end
+
+	local function MakeSliderCard(parent, title, minVal, maxVal, curVal, suffix, order, onChanged)
+		local card = Instance.new("Frame")
+		card.LayoutOrder = order or 1
+		card.Size = UDim2.new(1, 0, 0, 50)
+		card.Parent = parent
+		StyleCard(card)
+
+		local sfx = suffix or ""
+		local tLbl = Instance.new("TextLabel")
+		tLbl.Size = UDim2.new(0.65, -10, 0, 16)
+		tLbl.Position = UDim2.new(0, 10, 0, 6)
+		tLbl.BackgroundTransparency = 1
+		tLbl.Font = Enum.Font.GothamBold
+		tLbl.TextSize = isMobile and 10.5 or 11
+		tLbl.TextXAlignment = Enum.TextXAlignment.Left
+		tLbl.TextColor3 = Palette.TextLight
+		tLbl.ZIndex = 5
+		tLbl.Text = title
+		tLbl.Parent = card
+
+		local vLbl = Instance.new("TextLabel")
+		vLbl.Size = UDim2.new(0.35, -10, 0, 16)
+		vLbl.Position = UDim2.new(0.65, 0, 0, 6)
+		vLbl.BackgroundTransparency = 1
+		vLbl.Font = Enum.Font.GothamBold
+		vLbl.TextSize = 10
+		vLbl.TextXAlignment = Enum.TextXAlignment.Right
+		vLbl.TextColor3 = Palette.AccentIndigo
+		vLbl.ZIndex = 5
+		vLbl.Text = tostring(curVal) .. sfx
+		vLbl.Parent = card
+
+		local track = Instance.new("TextButton")
+		track.Size = UDim2.new(1, -20, 0, 14)
+		track.Position = UDim2.new(0, 10, 0, 28)
+		track.BackgroundColor3 = Palette.CardInnerBg
+		track.BorderSizePixel = 0
+		track.Text = ""
+		track.AutoButtonColor = false
+		track.ZIndex = 5
+		track.Parent = card
+		Instance.new("UICorner", track).CornerRadius = UDim.new(1, 0)
+
+		local initR = math.clamp((curVal - minVal) / math.max(1, maxVal - minVal), 0, 1)
+		local fill = Instance.new("Frame")
+		fill.Size = UDim2.new(initR, 0, 1, 0)
+		fill.BackgroundColor3 = Palette.AccentIndigo
+		fill.BorderSizePixel = 0
+		fill.ZIndex = 6
+		fill.Parent = track
+		Instance.new("UICorner", fill).CornerRadius = UDim.new(1, 0)
+
+		local function ApplyFromX(xPos)
+			local rel = math.clamp((xPos - track.AbsolutePosition.X) / math.max(1, track.AbsoluteSize.X), 0, 1)
+			local val = math.floor(minVal + (maxVal - minVal) * rel)
+			fill.Size = UDim2.new(rel, 0, 1, 0)
+			vLbl.Text = tostring(val) .. sfx
+			if onChanged then onChanged(val) end
+		end
+
+		track.InputBegan:Connect(function(input)
+			if IsPointerDownInput(input) then
+				State.ActiveSliderDrag = ApplyFromX
+				ApplyFromX(input.Position.X)
+			end
+		end)
+
+		return card, function(newVal)
+			local r = math.clamp((newVal - minVal) / math.max(1, maxVal - minVal), 0, 1)
+			fill.Size = UDim2.new(r, 0, 1, 0)
+			vLbl.Text = tostring(newVal) .. sfx
+		end
+	end
+
+	local function MakeButtonRow(parent, buttons, order)
+		local row = Instance.new("Frame")
+		row.LayoutOrder = order or 1
+		row.Size = UDim2.new(1, 0, 0, 28)
+		row.BackgroundTransparency = 1
+		row.ZIndex = 4
+		row.Parent = parent
+
+		local count = math.max(1, #buttons)
+		local gap = 6
+		local created = {}
+		for i, spec in ipairs(buttons) do
+			local b = Instance.new("TextButton")
+			b.Size = UDim2.new(1 / count, -((count - 1) * gap) / count, 1, 0)
+			b.Position = UDim2.new((i - 1) / count, ((i - 1) * gap) / count, 0, 0)
+			b.BackgroundColor3 = spec.color or Palette.AccentBlue
+			b.BorderSizePixel = 0
+			b.Font = Enum.Font.GothamBold
+			b.TextSize = isMobile and 9 or 9.5
+			b.TextTruncate = Enum.TextTruncate.AtEnd
+			b.TextColor3 = Palette.TextLight
+			b.ZIndex = 5
+			b.Text = spec.text
+			b.Parent = row
+			Instance.new("UICorner", b).CornerRadius = UDim.new(1, 0)
+			if spec.onClick then b.MouseButton1Click:Connect(function() spec.onClick(b) end) end
+			created[i] = b
+		end
+		return row, created
+	end
+
+	local function MakeListCard(parent, title, subtitle, listH, order)
+		local card = Instance.new("Frame")
+		card.LayoutOrder = order or 1
+		card.Size = UDim2.new(1, 0, 0, listH + 40)
+		card.Parent = parent
+		StyleCard(card)
+
+		local tLbl = Instance.new("TextLabel")
+		tLbl.Size = UDim2.new(1, -16, 0, 15)
+		tLbl.Position = UDim2.new(0, 10, 0, 6)
+		tLbl.BackgroundTransparency = 1
+		tLbl.Font = Enum.Font.GothamBold
+		tLbl.TextSize = 10.5
+		tLbl.TextXAlignment = Enum.TextXAlignment.Left
+		tLbl.TextColor3 = Palette.TextLight
+		tLbl.ZIndex = 5
+		tLbl.Text = title
+		tLbl.Parent = card
+
+		local sLbl = Instance.new("TextLabel")
+		sLbl.Size = UDim2.new(1, -16, 0, 13)
+		sLbl.Position = UDim2.new(0, 10, 0, 20)
+		sLbl.BackgroundTransparency = 1
+		sLbl.Font = Enum.Font.Gotham
+		sLbl.TextSize = 8.5
+		sLbl.TextXAlignment = Enum.TextXAlignment.Left
+		sLbl.TextColor3 = Palette.TextMuted
+		sLbl.ZIndex = 5
+		sLbl.Text = subtitle or ""
+		sLbl.Parent = card
+
+		local sf = Instance.new("ScrollingFrame")
+		sf.Size = UDim2.new(1, -16, 0, listH)
+		sf.Position = UDim2.new(0, 8, 0, 35)
+		sf.BackgroundColor3 = Palette.CardInnerBg
+		sf.BackgroundTransparency = 0.35
+		sf.BorderSizePixel = 0
+		sf.ScrollBarThickness = 3
+		sf.ScrollBarImageColor3 = Palette.TextMuted
+		sf.CanvasSize = UDim2.new(0, 0, 0, 0)
+		sf.ZIndex = 5
+		sf.Parent = card
+		Instance.new("UICorner", sf).CornerRadius = UDim.new(0, 8)
+
+		local ll = Instance.new("UIListLayout")
+		ll.Padding = UDim.new(0, 3)
+		ll.SortOrder = Enum.SortOrder.LayoutOrder
+		ll.Parent = sf
+
+		local lp = Instance.new("UIPadding")
+		lp.PaddingTop = UDim.new(0, 3)
+		lp.PaddingBottom = UDim.new(0, 3)
+		lp.PaddingLeft = UDim.new(0, 3)
+		lp.PaddingRight = UDim.new(0, 3)
+		lp.Parent = sf
+
+		ll:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function()
+			sf.CanvasSize = UDim2.new(0, 0, 0, ll.AbsoluteContentSize.Y + 8)
+		end)
+		return card, sf
+	end
+
+	local FloatingButtonRefs = {}
+
+	local function ClampButtonCoords(posSpec, btnW, btnH)
+		local vp = (workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize) or Vector2.new(1280, 720)
+		local maxX = math.max(4, vp.X - btnW - 4)
+		local maxY = math.max(4, vp.Y - btnH - 4)
+		local rawX = (posSpec and typeof(posSpec.x) == "number")
+			and posSpec.x
+			or (vp.X - btnW - 18)
+		local rawY = (posSpec and typeof(posSpec.y) == "number") and posSpec.y or 110
+		return math.floor(math.clamp(rawX, 4, maxX)), math.floor(math.clamp(rawY, 4, maxY))
+	end
+
+	local function CreateFloatingToggleButton(key, shortLabel, getVisible, getEnabled, setEnabled)
+		local circleSize = isMobile and 56 or 62
+		local saved = State.ButtonPositions[key] or { rightSide = true, y = 110 }
+		local cx, cy = ClampButtonCoords(saved, circleSize, circleSize)
+		State.ButtonPositions[key] = { x = cx, y = cy, rightSide = false }
+
+		local btn = Instance.new("TextButton")
+		btn.Name = "FloatBtn_" .. key
+		btn.Size = UDim2.new(0, circleSize, 0, circleSize)
+		btn.Position = UDim2.new(0, cx, 0, cy)
+		btn.BorderSizePixel = 0
+		btn.Font = Enum.Font.GothamBold
+		btn.TextSize = isMobile and 8.5 or 9.5
+		btn.TextWrapped = true
+		btn.TextColor3 = Palette.TextLight
+		btn.AutoButtonColor = false
+		btn.ZIndex = 210
+		btn.Parent = floatingLayer
+		Instance.new("UICorner", btn).CornerRadius = UDim.new(1, 0)
+
+		local stroke = Instance.new("UIStroke")
+		stroke.Color = Color3.fromRGB(255, 255, 255)
+		stroke.Transparency = 0.68
+		stroke.Thickness = 1.4
+		stroke.Parent = btn
+
+		local function RefreshVisual()
+			local on = (getEnabled() == true)
+			btn.Visible = (getVisible() == true)
+			btn.BackgroundColor3 = on and Palette.BtnGreen or Palette.BtnRed
+			btn.Text = string.format("%s\n%s", shortLabel, on and "ON" or "OFF")
+			local p = State.ButtonPositions[key]
+			if p then
+				local sx, sy = ClampButtonCoords(p, circleSize, circleSize)
+				p.x, p.y, p.rightSide = sx, sy, false
+				btn.Position = UDim2.new(0, sx, 0, sy)
+			end
+		end
+
+		local movedDuringPress = false
+
+		btn.InputBegan:Connect(function(input)
+			if IsPointerDownInput(input) then
+				movedDuringPress = false
+				if not State.FreezeButtonsEnabled then
+					local startX, startY = btn.Position.X.Offset, btn.Position.Y.Offset
+					State.ActiveButtonDrag = {
+						button = btn,
+						key = key,
+						width = circleSize,
+						height = circleSize,
+						startPointer = input.Position,
+						startOffsetX = startX,
+						startOffsetY = startY,
+						onMoved = function()
+							movedDuringPress = true
+						end,
+					}
+				end
+			end
+		end)
+
+		btn.MouseButton1Click:Connect(function()
+			if movedDuringPress then
+				movedDuringPress = false
+				return
+			end
+			setEnabled(not getEnabled())
+			RefreshVisual()
+			if UI.RefreshPvpControls then UI.RefreshPvpControls() end
+			RefreshHeaderStrip()
+			SaveConfig()
+		end)
+
+		RefreshVisual()
+		FloatingButtonRefs[key] = { Button = btn, Refresh = RefreshVisual, Width = circleSize, Height = circleSize }
+	end
+
+	local function RefreshAllFloatingButtons()
+		for _, entry in pairs(FloatingButtonRefs) do
+			if entry and entry.Refresh then entry.Refresh() end
+		end
+	end
+
+	pages.PVP = MakePage("Page_PVP")
+	pages.BUTTONS = MakePage("Page_BUTTONS")
+	pages.TP = MakePage("Page_TP")
+	pages.CRATE = MakePage("Page_CRATE")
+	pages.ESP = MakePage("Page_ESP")
+	pages.CONFIG = MakePage("Page_CONFIG")
+
+	-- 1. PVP PAGE
+	local _, setSilentVis, silentBindBtn = MakeSwitchCard(
+		pages.PVP, "Silent Aim", "Redirect shots toward best target in FOV",
+		State.SilentAimEnabled, State.SilentAimKey, 1,
+		function()
+			State.SilentAimEnabled = not State.SilentAimEnabled
+			fovRing.Visible = State.ShowFovCircle
+			RefreshHeaderStrip()
+			SaveConfig()
+			if UI.RefreshPvpControls then UI.RefreshPvpControls() end
+		end,
+		function(btn)
+			State.ListeningForBind = "SILENT"
+			btn.Text = "PRESS KEY..."
+		end
+	)
+
+	local _, setShootVis, shootBindBtn = MakeSwitchCard(
+		pages.PVP, "Auto Shoot", "Fire equipped weapon when target is visible",
+		State.AutoShootEnabled, State.AutoShootKey, 4,
+		function()
+			State.AutoShootEnabled = not State.AutoShootEnabled
+			RefreshHeaderStrip()
+			SaveConfig()
+			if UI.RefreshPvpControls then UI.RefreshPvpControls() end
+		end,
+		function(btn)
+			State.ListeningForBind = "SHOOT"
+			btn.Text = "PRESS KEY..."
+		end
+	)
+
+	local _, setWallVis = MakeSwitchCard(
+		pages.PVP, "Wall Check", "Require line of sight before aiming/shooting",
+		State.WallCheckEnabled, nil, 5,
+		function()
+			State.WallCheckEnabled = not State.WallCheckEnabled
+			SaveConfig()
+			if UI.RefreshPvpControls then UI.RefreshPvpControls() end
+		end
+	)
+
+	local _, setFovCircleVis = MakeSwitchCard(
+		pages.PVP, "FOV Circle", "Display targeting radius ring on screen",
+		State.ShowFovCircle, nil, 6,
+		function()
+			State.ShowFovCircle = not State.ShowFovCircle
+			fovRing.Visible = State.ShowFovCircle
+			SaveConfig()
+			if UI.RefreshPvpControls then UI.RefreshPvpControls() end
+		end
+	)
+
+	local _, setFovRadVal = MakeSliderCard(
+		pages.PVP, "FOV Radius", 30, 800, State.FovRadius, "px", 7,
+		function(v)
+			State.FovRadius = v
+			fovRing.Size = UDim2.new(0, v * 2, 0, v * 2)
+			RefreshHeaderStrip()
+		end
+	)
+
+	local aimParts = { "Head", "HumanoidRootPart", "LeftFoot", "RightFoot" }
+	MakeButtonRow(pages.PVP, {
+		{
+			text = "Aim Part: " .. State.AimPart,
+			color = Palette.AccentBlue,
+			onClick = function(btn)
+				local idx = 1
+				for i, pName in ipairs(aimParts) do
+					if pName == State.AimPart then idx = i; break end
+				end
+				idx = (idx % #aimParts) + 1
+				State.AimPart = aimParts[idx]
+				btn.Text = "Aim Part: " .. State.AimPart
+				RefreshHeaderStrip()
+				SaveConfig()
+			end,
+		},
+		{
+			text = "TP Nearest Safe",
+			color = Palette.AccentGreen,
+			onClick = function(btn)
+				local _, msg = TpToNearestSafeBeacon()
+				if msg then
+					btn.Text = msg
+					task.delay(1.2, function() if btn and btn.Parent then btn.Text = "TP Nearest Safe" end end)
+				end
+			end,
+		},
+	}, 8)
+
+	local _, wlScroll = MakeListCard(pages.PVP, "Whitelist", "Excluded from Silent Aim & Auto Shoot", isMobile and 64 or 76, 9)
+	local _, pvpPlayerScroll = MakeListCard(pages.PVP, "Quick Targets", "Tap name to TP behind (3 studs) or toggle WL", isMobile and 72 or 88, 10)
+
+	-- 2. BUTTONS PAGE
+	local _, setSilentBtnSwitch = MakeSwitchCard(
+		pages.BUTTONS, "Silent Aim Button", "Show circular Silent Aim toggle on right (Green=ON, Red=OFF)",
+		State.ShowSilentAimButton, nil, 1,
+		function()
+			State.ShowSilentAimButton = not State.ShowSilentAimButton
+			RefreshAllFloatingButtons()
+			SaveConfig()
+			if UI.RefreshPvpControls then UI.RefreshPvpControls() end
+		end
+	)
+
+	local _, setWallBtnSwitch = MakeSwitchCard(
+		pages.BUTTONS, "Wall Check Button", "Show circular Wall Check toggle on right (Green=ON, Red=OFF)",
+		State.ShowWallCheckButton, nil, 3,
+		function()
+			State.ShowWallCheckButton = not State.ShowWallCheckButton
+			RefreshAllFloatingButtons()
+			SaveConfig()
+			if UI.RefreshPvpControls then UI.RefreshPvpControls() end
+		end
+	)
+
+	local _, setAutoShootBtnSwitch = MakeSwitchCard(
+		pages.BUTTONS, "Auto Shoot Button", "Show circular Auto Shoot toggle on right (Green=ON, Red=OFF)",
+		State.ShowAutoShootButton, nil, 4,
+		function()
+			State.ShowAutoShootButton = not State.ShowAutoShootButton
+			RefreshAllFloatingButtons()
+			SaveConfig()
+			if UI.RefreshPvpControls then UI.RefreshPvpControls() end
+		end
+	)
+
+	local _, setFreezeBtnSwitch = MakeSwitchCard(
+		pages.BUTTONS, "Freeze Buttons", "Lock circular button positions so they cannot be dragged",
+		State.FreezeButtonsEnabled, nil, 5,
+		function()
+			State.FreezeButtonsEnabled = not State.FreezeButtonsEnabled
+			if State.FreezeButtonsEnabled then State.ActiveButtonDrag = nil end
+			SaveConfig()
+			if UI.RefreshPvpControls then UI.RefreshPvpControls() end
+		end
+	)
+
+	CreateFloatingToggleButton(
+		"SilentAim", "Silent",
+		function() return State.ShowSilentAimButton end,
+		function() return State.SilentAimEnabled end,
+		function(v)
+			State.SilentAimEnabled = v
+			fovRing.Visible = State.ShowFovCircle
+		end
+	)
+
+	CreateFloatingToggleButton(
+		"WallCheck", "Wall",
+		function() return State.ShowWallCheckButton end,
+		function() return State.WallCheckEnabled end,
+		function(v) State.WallCheckEnabled = v end
+	)
+
+	CreateFloatingToggleButton(
+		"AutoShoot", "Shoot",
+		function() return State.ShowAutoShootButton end,
+		function() return State.AutoShootEnabled end,
+		function(v) State.AutoShootEnabled = v end
+	)
+
+	-- 3. TP PAGE
+	MakeButtonRow(pages.TP, {
+		{
+			text = "TP Nearest Safe",
+			color = Palette.AccentGreen,
+			onClick = function(btn)
+				local _, msg = TpToNearestSafeBeacon()
+				if msg then
+					btn.Text = msg
+					task.delay(1.2, function() if btn and btn.Parent then btn.Text = "TP Nearest Safe" end end)
+				end
+			end,
+		},
+		{
+			text = "TP Nearest ATM",
+			color = Palette.AccentBlue,
+			onClick = function(btn)
+				local _, msg = TpToNearestAtm()
+				if msg then
+					btn.Text = msg
+					task.delay(1.2, function() if btn and btn.Parent then btn.Text = "TP Nearest ATM" end end)
+				end
+			end,
+		},
+	}, 1)
+
+	local deathCard = Instance.new("Frame")
+	deathCard.LayoutOrder = 2
+	deathCard.Size = UDim2.new(1, 0, 0, 44)
+	deathCard.Parent = pages.TP
+	StyleCard(deathCard)
+
+	local deathLbl = Instance.new("TextLabel")
+	deathLbl.Size = UDim2.new(1, -16, 0, 16)
+	deathLbl.Position = UDim2.new(0, 10, 0, 5)
+	deathLbl.BackgroundTransparency = 1
+	deathLbl.Font = Enum.Font.GothamBold
+	deathLbl.TextSize = 10.5
+	deathLbl.TextXAlignment = Enum.TextXAlignment.Left
+	deathLbl.TextColor3 = Palette.TextLight
+	deathLbl.ZIndex = 5
+	deathLbl.Text = "Last Death Spot"
+	deathLbl.Parent = deathCard
+
+	local deathVal = Instance.new("TextLabel")
+	deathVal.Size = UDim2.new(1, -16, 0, 16)
+	deathVal.Position = UDim2.new(0, 10, 0, 22)
+	deathVal.BackgroundTransparency = 1
+	deathVal.Font = Enum.Font.Gotham
+	deathVal.TextSize = 9.5
+	deathVal.TextXAlignment = Enum.TextXAlignment.Left
+	deathVal.TextColor3 = Palette.TextMuted
+	deathVal.ZIndex = 5
+	deathVal.Text = "NONE"
+	deathVal.Parent = deathCard
+	UI.DeathSpotStatus = deathVal
+
+	MakeButtonRow(pages.TP, {
+		{
+			text = "TP Death Spot",
+			color = Palette.AccentRed,
+			onClick = function() TpToDeathSpot() end,
+		},
+		{
+			text = "Clear Spot",
+			color = Palette.NavActiveBg,
+			onClick = function()
+				State.SavedDeathCFrame = nil
+				deathVal.Text = "NONE"
+			end,
+		},
+	}, 3)
+
+	local locCard = Instance.new("Frame")
+	locCard.LayoutOrder = 4
+	locCard.Size = UDim2.new(1, 0, 0, 118)
+	locCard.Parent = pages.TP
+	StyleCard(locCard)
+
+	local locTitle = Instance.new("TextLabel")
+	locTitle.Size = UDim2.new(1, -16, 0, 16)
+	locTitle.Position = UDim2.new(0, 10, 0, 6)
+	locTitle.BackgroundTransparency = 1
+	locTitle.Font = Enum.Font.GothamBold
+	locTitle.TextSize = 10.5
+	locTitle.TextXAlignment = Enum.TextXAlignment.Left
+	locTitle.TextColor3 = Palette.TextLight
+	locTitle.ZIndex = 5
+	locTitle.Text = "Map Locations"
+	locTitle.Parent = locCard
+
+	local locGridHolder = Instance.new("Frame")
+	locGridHolder.Size = UDim2.new(1, -16, 0, 88)
+	locGridHolder.Position = UDim2.new(0, 8, 0, 24)
+	locGridHolder.BackgroundTransparency = 1
+	locGridHolder.ZIndex = 5
+	locGridHolder.Parent = locCard
+
+	local locGrid = Instance.new("UIGridLayout")
+	locGrid.CellSize = UDim2.new(0.5, -3, 0, 20)
+	locGrid.CellPadding = UDim2.new(0, 6, 0, 2)
+	locGrid.SortOrder = Enum.SortOrder.LayoutOrder
+	locGrid.Parent = locGridHolder
+
+	for idx, loc in ipairs(Config.Locations) do
+		local b = Instance.new("TextButton")
+		b.LayoutOrder = idx
+		b.BackgroundColor3 = Palette.CardInnerBg
+		b.BorderSizePixel = 0
+		b.Font = Enum.Font.GothamBold
+		b.TextSize = 9
+		b.TextTruncate = Enum.TextTruncate.AtEnd
+		b.TextColor3 = Palette.TextLight
+		b.ZIndex = 6
+		b.Text = loc.Name
+		b.Parent = locGridHolder
+		Instance.new("UICorner", b).CornerRadius = UDim.new(1, 0)
+		b.MouseButton1Click:Connect(function() TeleportToCFrame(GetLocationCFrame(loc)) end)
+	end
+
+	local _, tpPlayerScroll = MakeListCard(pages.TP, "Players (TP Behind)", "Tap a player to teleport 3 studs behind", isMobile and 70 or 86, 5)
+
+	-- 4. CRATE PAGE
+	local crateCard = Instance.new("Frame")
+	crateCard.LayoutOrder = 1
+	crateCard.Size = UDim2.new(1, 0, 0, 44)
+	crateCard.Parent = pages.CRATE
+	StyleCard(crateCard)
+
+	local crateLbl = Instance.new("TextLabel")
+	crateLbl.Size = UDim2.new(1, -16, 0, 16)
+	crateLbl.Position = UDim2.new(0, 10, 0, 5)
+	crateLbl.BackgroundTransparency = 1
+	crateLbl.Font = Enum.Font.GothamBold
+	crateLbl.TextSize = 10.5
+	crateLbl.TextXAlignment = Enum.TextXAlignment.Left
+	crateLbl.TextColor3 = Palette.TextLight
+	crateLbl.ZIndex = 5
+	crateLbl.Text = "Crate Counter"
+	crateLbl.Parent = crateCard
+
+	local crateVal = Instance.new("TextLabel")
+	crateVal.Size = UDim2.new(1, -16, 0, 16)
+	crateVal.Position = UDim2.new(0, 10, 0, 22)
+	crateVal.BackgroundTransparency = 1
+	crateVal.Font = Enum.Font.Gotham
+	crateVal.TextSize = 9.5
+	crateVal.TextXAlignment = Enum.TextXAlignment.Left
+	crateVal.TextColor3 = Palette.AccentIndigo
+	crateVal.ZIndex = 5
+	crateVal.Text = State.Crate.LastAction
+	crateVal.Parent = crateCard
+	UI.CrateStatus = crateVal
+
+	local _, setCrateSwitch = MakeSwitchCard(
+		pages.CRATE, "Instant Buy & Skip", "Auto-press visible Buy and Skip crate prompts",
+		Config.AutoOpenAndSkip, nil, 2,
+		function()
+			Config.AutoOpenAndSkip = not Config.AutoOpenAndSkip
+			CachedCrateContainer = nil
+			if not Config.AutoOpenAndSkip then State.Crate.LastAction = "Idle" end
+			RefreshHeaderStrip()
+			SaveConfig()
+			if UI.RefreshPvpControls then UI.RefreshPvpControls() end
+		end
+	)
+
+	local _, setZeroHoldSwitch = MakeSwitchCard(
+		pages.CRATE, "Zero-Hold Prompts", "Set HoldDuration to 0 on proximity prompts",
+		State.ZeroHoldPromptsEnabled, nil, 3,
+		function()
+			State.ZeroHoldPromptsEnabled = not State.ZeroHoldPromptsEnabled
+			if State.ZeroHoldPromptsEnabled then pcall(ApplyZeroHoldPromptsPass) end
+			SaveConfig()
+			if UI.RefreshPvpControls then UI.RefreshPvpControls() end
+		end
+	)
+
+	MakeButtonRow(pages.CRATE, {
+		{
+			text = "Reset Counters",
+			color = Palette.NavActiveBg,
+			onClick = function()
+				State.Crate.BuyCount, State.Crate.SkipCount = 0, 0
+				State.Crate.LastAction = Config.AutoOpenAndSkip and "Buy:0 | Skip:0" or "Idle"
+				crateVal.Text = State.Crate.LastAction
+				RefreshHeaderStrip()
+			end,
+		},
+		{
+			text = "Step Once",
+			color = Palette.AccentBlue,
+			onClick = function()
+				StepInstantCrate()
+				crateVal.Text = State.Crate.LastAction
+			end,
+		},
+	}, 4)
+
+	-- 5. ESP PAGE
+	local _, setPlayerEspSwitch = MakeSwitchCard(
+		pages.ESP, "Player ESP", "Highlight players with health bar & distance",
+		State.EspEnabled, nil, 1,
+		function()
+			State.EspEnabled = not State.EspEnabled
+			RefreshEsp()
+			RefreshHeaderStrip()
+			SaveConfig()
+			if UI.RefreshPvpControls then UI.RefreshPvpControls() end
+		end
+	)
+
+	local _, setWeaponEspSwitch = MakeSwitchCard(
+		pages.ESP, "Weapon ESP", "Show equipped/backpack guns and ammo above players",
+		State.WeaponEspEnabled, nil, 2,
+		function()
+			State.WeaponEspEnabled = not State.WeaponEspEnabled
+			getgenv().ARABSPIN_ESP_STOP = not State.WeaponEspEnabled
+			SyncWeaponEspModule()
+			RefreshHeaderStrip()
+			SaveConfig()
+			if UI.RefreshPvpControls then UI.RefreshPvpControls() end
+		end
+	)
+
+	-- 6. CONFIG PAGE
+	local cfgCard = Instance.new("Frame")
+	cfgCard.LayoutOrder = 1
+	cfgCard.Size = UDim2.new(1, 0, 0, 42)
+	cfgCard.Parent = pages.CONFIG
+	StyleCard(cfgCard)
+
+	local cfgStatusLbl = Instance.new("TextLabel")
+	cfgStatusLbl.Size = UDim2.new(1, -16, 1, 0)
+	cfgStatusLbl.Position = UDim2.new(0, 10, 0, 0)
+	cfgStatusLbl.BackgroundTransparency = 1
+	cfgStatusLbl.Font = Enum.Font.GothamBold
+	cfgStatusLbl.TextSize = 10
+	cfgStatusLbl.TextXAlignment = Enum.TextXAlignment.Left
+	cfgStatusLbl.TextColor3 = Palette.TextMuted
+	cfgStatusLbl.ZIndex = 5
+	cfgStatusLbl.Text = "Config Ready"
+	cfgStatusLbl.Parent = cfgCard
+
+	local _, setHideUserSwitch = MakeSwitchCard(
+		pages.CONFIG, "Hide Username", "Mask your name locally with dots",
+		State.HideUsernameEnabled, nil, 2,
+		function()
+			State.HideUsernameEnabled = not State.HideUsernameEnabled
+			pcall(ApplyHideUsernamePass)
+			cfgStatusLbl.Text = State.HideUsernameEnabled and "Username hidden locally" or "Username restored"
+			SaveConfig()
+			if UI.RefreshPvpControls then UI.RefreshPvpControls() end
+		end
+	)
+
+	local _, setFpsBoostSwitch = MakeSwitchCard(
+		pages.CONFIG, "FPS Boost", "Simplify materials, shadows, and effects",
+		State.FpsBoostEnabled, nil, 3,
+		function()
+			State.FpsBoostEnabled = not State.FpsBoostEnabled
+			pcall(ApplyFpsBoostPass)
+			cfgStatusLbl.Text = State.FpsBoostEnabled and "FPS boost enabled" or "FPS boost restored"
+			SaveConfig()
+			if UI.RefreshPvpControls then UI.RefreshPvpControls() end
+		end
+	)
+
+	MakeButtonRow(pages.CONFIG, {
+		{
+			text = "Save Config",
+			color = Palette.AccentGreen,
+			onClick = function()
+				cfgStatusLbl.Text = SaveConfig() and "Saved config" or "Save unavailable"
+			end,
+		},
+		{
+			text = "Load Config",
+			color = Palette.AccentBlue,
+			onClick = function()
+				LoadConfig()
+				if UI.SyncAllFromState then UI.SyncAllFromState() end
+				cfgStatusLbl.Text = "Loaded config"
+			end,
+		},
+		{
+			text = "Rejoin",
+			color = Palette.NavActiveBg,
+			onClick = function() RejoinServer() end,
+		},
+	}, 4)
+
+	-- Dynamic lists
+	local function RefreshWhitelistBox()
+		if not IsCurrentInstance() then return end
+		for _, child in ipairs(wlScroll:GetChildren()) do
+			if child:IsA("Frame") or child:IsA("TextLabel") then child:Destroy() end
+		end
+		local entries = {}
+		for k, v in pairs(State.Whitelist) do
+			table.insert(entries, { Key = k, Name = tostring(v.Name or k), UserId = tonumber(v.UserId) or 0 })
+		end
+		table.sort(entries, function(a, b) return string.lower(a.Name) < string.lower(b.Name) end)
+		if #entries == 0 then
+			local emptyLbl = Instance.new("TextLabel")
+			emptyLbl.Size = UDim2.new(1, -6, 0, 20)
+			emptyLbl.BackgroundTransparency = 1
+			emptyLbl.Font = Enum.Font.Gotham
+			emptyLbl.TextSize = 9
+			emptyLbl.TextXAlignment = Enum.TextXAlignment.Left
+			emptyLbl.TextColor3 = Palette.TextMuted
+			emptyLbl.ZIndex = 6
+			emptyLbl.Text = "No whitelisted players"
+			emptyLbl.Parent = wlScroll
+			return
+		end
+		for idx, item in ipairs(entries) do
+			local row = Instance.new("Frame")
+			row.LayoutOrder = idx
+			row.Size = UDim2.new(1, -2, 0, 24)
+			row.BackgroundColor3 = Palette.CardBg
+			row.BorderSizePixel = 0
+			row.ZIndex = 6
+			row.Parent = wlScroll
+			Instance.new("UICorner", row).CornerRadius = UDim.new(0, 8)
+
+			local nLbl = Instance.new("TextLabel")
+			nLbl.Size = UDim2.new(1, -60, 1, 0)
+			nLbl.Position = UDim2.new(0, 6, 0, 0)
+			nLbl.BackgroundTransparency = 1
+			nLbl.Font = Enum.Font.GothamBold
+			nLbl.TextSize = 9.5
+			nLbl.TextXAlignment = Enum.TextXAlignment.Left
+			nLbl.TextTruncate = Enum.TextTruncate.AtEnd
+			nLbl.TextColor3 = Palette.TextLight
+			nLbl.ZIndex = 7
+			nLbl.Text = item.Name
+			nLbl.Parent = row
+
+			local remBtn = Instance.new("TextButton")
+			remBtn.Size = UDim2.new(0, 50, 0, 18)
+			remBtn.Position = UDim2.new(1, -54, 0.5, -9)
+			remBtn.BackgroundColor3 = Palette.AccentRed
+			remBtn.BorderSizePixel = 0
+			remBtn.Font = Enum.Font.GothamBold
+			remBtn.TextSize = 8.5
+			remBtn.TextColor3 = Palette.TextLight
+			remBtn.ZIndex = 7
+			remBtn.Text = "Remove"
+			remBtn.Parent = row
+			Instance.new("UICorner", remBtn).CornerRadius = UDim.new(1, 0)
+			remBtn.MouseButton1Click:Connect(function()
+				SetWhitelisted(item.Name, item.UserId, false)
+				RefreshWhitelistBox()
+				RefreshEsp()
+				if UI.RefreshPvpPlayers then UI.RefreshPvpPlayers() end
+			end)
+		end
+	end
+
+	UI.RefreshPvpPlayers = function()
+		if not IsCurrentInstance() then return end
+		for _, child in ipairs(pvpPlayerScroll:GetChildren()) do
+			if child:IsA("Frame") or child:IsA("TextLabel") then child:Destroy() end
+		end
+		local added = 0
+		for _, plr in ipairs(Players:GetPlayers()) do
+			if plr ~= LocalPlayer then
+				added += 1
+				local whitelisted = IsPlayerWhitelisted(plr)
+				local row = Instance.new("Frame")
+				row.Size = UDim2.new(1, -2, 0, 24)
+				row.BackgroundColor3 = Palette.CardBg
+				row.BorderSizePixel = 0
+				row.ZIndex = 6
+				row.Parent = pvpPlayerScroll
+				Instance.new("UICorner", row).CornerRadius = UDim.new(0, 8)
+
+				local tpBtn = Instance.new("TextButton")
+				tpBtn.Size = UDim2.new(1, -58, 1, 0)
+				tpBtn.Position = UDim2.new(0, 6, 0, 0)
+				tpBtn.BackgroundTransparency = 1
+				tpBtn.Font = Enum.Font.GothamBold
+				tpBtn.TextSize = 9.5
+				tpBtn.TextXAlignment = Enum.TextXAlignment.Left
+				tpBtn.TextTruncate = Enum.TextTruncate.AtEnd
+				tpBtn.TextColor3 = whitelisted and Color3.fromRGB(110, 235, 165) or Palette.TextLight
+				tpBtn.ZIndex = 7
+				tpBtn.Text = plr.Name .. (whitelisted and " [WL]" or "")
+				tpBtn.Parent = row
+				tpBtn.MouseButton1Click:Connect(function() TpBehindPlayer(plr) end)
+
+				local wlBtn = Instance.new("TextButton")
+				wlBtn.Size = UDim2.new(0, 48, 0, 18)
+				wlBtn.Position = UDim2.new(1, -52, 0.5, -9)
+				wlBtn.BackgroundColor3 = whitelisted and Palette.AccentGreen or Palette.NavActiveBg
+				wlBtn.BorderSizePixel = 0
+				wlBtn.Font = Enum.Font.GothamBold
+				wlBtn.TextSize = 8.5
+				wlBtn.TextColor3 = Palette.TextLight
+				wlBtn.ZIndex = 7
+				wlBtn.Text = whitelisted and "WL" or "+ WL"
+				wlBtn.Parent = row
+				Instance.new("UICorner", wlBtn).CornerRadius = UDim.new(1, 0)
+				wlBtn.MouseButton1Click:Connect(function()
+					SetWhitelisted(plr.Name, plr.UserId, not IsPlayerWhitelisted(plr))
+					RefreshWhitelistBox()
+					UI.RefreshPvpPlayers()
+					RefreshEsp()
+				end)
+			end
+		end
+		if added == 0 then
+			local noneLbl = Instance.new("TextLabel")
+			noneLbl.Size = UDim2.new(1, -6, 0, 20)
+			noneLbl.BackgroundTransparency = 1
+			noneLbl.Font = Enum.Font.Gotham
+			noneLbl.TextSize = 9
+			noneLbl.TextXAlignment = Enum.TextXAlignment.Left
+			noneLbl.TextColor3 = Palette.TextMuted
+			noneLbl.ZIndex = 6
+			noneLbl.Text = "No other players in server"
+			noneLbl.Parent = pvpPlayerScroll
+		end
+	end
+
+	UI.RefreshTpPlayers = function()
+		if not IsCurrentInstance() then return end
+		for _, child in ipairs(tpPlayerScroll:GetChildren()) do
+			if child:IsA("TextButton") or child:IsA("TextLabel") then child:Destroy() end
+		end
+		local added = 0
+		for _, plr in ipairs(Players:GetPlayers()) do
+			if plr ~= LocalPlayer then
+				added += 1
+				local row = Instance.new("TextButton")
+				row.Size = UDim2.new(1, -2, 0, 24)
+				row.BackgroundColor3 = Palette.CardBg
+				row.BorderSizePixel = 0
+				row.Font = Enum.Font.GothamBold
+				row.TextSize = 9.5
+				row.TextXAlignment = Enum.TextXAlignment.Left
+				row.TextTruncate = Enum.TextTruncate.AtEnd
+				row.TextColor3 = Palette.TextLight
+				row.ZIndex = 6
+				row.Text = "  " .. plr.Name .. " (Behind)"
+				row.Parent = tpPlayerScroll
+				Instance.new("UICorner", row).CornerRadius = UDim.new(1, 0)
+				row.MouseButton1Click:Connect(function() TpBehindPlayer(plr) end)
+			end
+		end
+		if added == 0 then
+			local noneLbl = Instance.new("TextLabel")
+			noneLbl.Size = UDim2.new(1, -6, 0, 20)
+			noneLbl.BackgroundTransparency = 1
+			noneLbl.Font = Enum.Font.Gotham
+			noneLbl.TextSize = 9
+			noneLbl.TextXAlignment = Enum.TextXAlignment.Left
+			noneLbl.TextColor3 = Palette.TextMuted
+			noneLbl.ZIndex = 6
+			noneLbl.Text = "No other players in server"
+			noneLbl.Parent = tpPlayerScroll
+		end
+	end
+
+	UI.RefreshPvpControls = function()
+		setSilentVis(State.SilentAimEnabled)
+		setShootVis(State.AutoShootEnabled)
+		setWallVis(State.WallCheckEnabled)
+		setFovCircleVis(State.ShowFovCircle)
+		setFovRadVal(State.FovRadius)
+		setSilentBtnSwitch(State.ShowSilentAimButton)
+		setWallBtnSwitch(State.ShowWallCheckButton)
+		setAutoShootBtnSwitch(State.ShowAutoShootButton)
+		setFreezeBtnSwitch(State.FreezeButtonsEnabled)
+		setCrateSwitch(Config.AutoOpenAndSkip)
+		setZeroHoldSwitch(State.ZeroHoldPromptsEnabled)
+		setPlayerEspSwitch(State.EspEnabled)
+		setWeaponEspSwitch(State.WeaponEspEnabled)
+		setHideUserSwitch(State.HideUsernameEnabled)
+		setFpsBoostSwitch(State.FpsBoostEnabled)
+		if silentBindBtn then silentBindBtn.Text = FormatBind(State.SilentAimKey) end
+		if shootBindBtn then shootBindBtn.Text = FormatBind(State.AutoShootKey) end
+		RefreshAllFloatingButtons()
+	end
+
+	UI.SyncAllFromState = function()
+		UI.RefreshPvpControls()
+		fovRing.Size = UDim2.new(0, State.FovRadius * 2, 0, State.FovRadius * 2)
+		fovRing.Visible = State.ShowFovCircle
+		RefreshWhitelistBox()
+		UI.RefreshPvpPlayers()
+		UI.RefreshTpPlayers()
+		RefreshEsp()
+		RefreshHeaderStrip()
+		if State.ZeroHoldPromptsEnabled then pcall(ApplyZeroHoldPromptsPass) end
+		pcall(ApplyHideUsernamePass)
+		pcall(ApplyFpsBoostPass)
+	end
+
+	-- Dragging & sliders
+	local dragging, dragStart, startPos = false, nil, nil
+	local function HookDrag(frame)
+		frame.InputBegan:Connect(function(input)
+			if IsPointerDownInput(input) then
+				dragging, dragStart, startPos = true, input.Position, window.Position
+			end
+		end)
+	end
+	HookDrag(dotsRow)
+	HookDrag(sidebar)
+	HookDrag(topBar)
+
+	UserInputService.InputChanged:Connect(function(input)
+		if IsPointerMoveInput(input) then
+			if dragging and dragStart then
+				local d = input.Position - dragStart
+				window.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+			end
+			if State.ActiveSliderDrag then
+				State.ActiveSliderDrag(input.Position.X)
+			end
+			if State.ActiveButtonDrag and not State.FreezeButtonsEnabled then
+				local bDrag = State.ActiveButtonDrag
+				local delta = input.Position - bDrag.startPointer
+				if delta.Magnitude > 5 and bDrag.onMoved then
+					bDrag.onMoved()
+				end
+				local nx, ny = ClampButtonCoords({ x = bDrag.startOffsetX + delta.X, y = bDrag.startOffsetY + delta.Y }, bDrag.width, bDrag.height)
+				bDrag.button.Position = UDim2.new(0, nx, 0, ny)
+				State.ButtonPositions[bDrag.key] = { x = nx, y = ny, rightSide = false }
+			end
+		end
+	end)
+
+	UserInputService.InputEnded:Connect(function(input)
+		if IsPointerDownInput(input) then
+			dragging = false
+			if State.ActiveSliderDrag then
+				State.ActiveSliderDrag = nil
+				SaveConfig()
+			end
+			if State.ActiveButtonDrag then
+				State.ActiveButtonDrag = nil
+				SaveConfig()
+			end
+		end
+	end)
+
+	if workspace.CurrentCamera then
+		workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(function()
+			RefreshAllFloatingButtons()
+			if State.Collapsed then return end
+			local cam = workspace.CurrentCamera
+			if not cam then return end
+			local nw, nh = ComputeWindowGeometry(cam.ViewportSize, isMobile)
+			WIN_W, WIN_H = nw, nh
+			window.Size = UDim2.new(0, WIN_W, 0, WIN_H)
+		end)
+	end
+
+	-- XXSantaGift: show a TP button only while a gift is spawned
+	do
+		local giftBtn = Instance.new("TextButton")
+		giftBtn.Name = "SantaGiftTP"
+		giftBtn.AnchorPoint = Vector2.new(0.5, 0)
+		giftBtn.Position = UDim2.new(0.5, 0, 0, 60)
+		giftBtn.Size = UDim2.new(0, 160, 0, 40)
+		giftBtn.BackgroundColor3 = Palette.BtnGreen
+		giftBtn.BorderSizePixel = 0
+		giftBtn.Font = Enum.Font.GothamBold
+		giftBtn.TextSize = 12
+		giftBtn.TextColor3 = Palette.TextLight
+		giftBtn.Visible = false
+		giftBtn.ZIndex = 210
+		giftBtn.Parent = floatingLayer
+		Instance.new("UICorner", giftBtn).CornerRadius = UDim.new(1, 0)
+
+		local function findGift()
+			local _, hrp = GetCharacterParts(LocalPlayer)
+			local bestCf, bestDist = nil, math.huge
+			for _, obj in ipairs(workspace:GetDescendants()) do
+				if obj.Name == "XXSantaGift" then
+					local part = obj:IsA("BasePart") and obj or obj:FindFirstChildWhichIsA("BasePart", true)
+					if part then
+						local dist = hrp and (part.Position - hrp.Position).Magnitude or 0
+						if not bestCf or dist < bestDist then
+							bestCf, bestDist = part.CFrame, dist
+						end
+					end
+				end
+			end
+			return bestCf, bestDist
+		end
+
+		giftBtn.MouseButton1Click:Connect(function()
+			local cf = findGift()
+			if cf then TeleportToCFrame(cf + Vector3.new(0, 3, 0)) end
+		end)
+
+		task.spawn(function()
+			while IsCurrentInstance() and ScreenGui.Parent do
+				local cf, dist = findGift()
+				giftBtn.Visible = cf ~= nil
+				if cf then giftBtn.Text = string.format("TP Santa Gift (%.0f)", dist) end
+				task.wait(1)
+			end
+		end)
+	end
+
+	SetActiveTab("PVP")
+	UI.SyncAllFromState()
+
+	LocalPlayer.CharacterAdded:Connect(function()
+		if not IsCurrentInstance() then return end
+		PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+		task.defer(function()
+			if IsCurrentInstance() then
+				SyncWeaponEspModule()
+				RefreshEsp()
+				if State.HideUsernameEnabled then pcall(ApplyHideUsernamePass) end
+			end
+		end)
+	end)
+
+	Players.PlayerAdded:Connect(function(plr)
+		if not IsCurrentInstance() then return end
+		if UI.RefreshTpPlayers then UI.RefreshTpPlayers() end
+		if UI.RefreshPvpPlayers then UI.RefreshPvpPlayers() end
+		if State.EspEnabled then EnsurePlayerEsp(plr) end
+		if State.WeaponEspEnabled then attachESP(plr) end
+	end)
+
+	Players.PlayerRemoving:Connect(function(plr)
+		if not IsCurrentInstance() then return end
+		if UI.RefreshTpPlayers then UI.RefreshTpPlayers() end
+		if UI.RefreshPvpPlayers then UI.RefreshPvpPlayers() end
+		RemovePlayerEsp(plr)
+	end)
+
+	UserInputService.InputBegan:Connect(function(input, gameProcessed)
+		if not IsCurrentInstance() or not ScreenGui or not ScreenGui.Parent then return end
+		if isMobile then return end
+		if State.ListeningForBind then
+			if input.UserInputType == Enum.UserInputType.Keyboard then
+				local kc = (input.KeyCode == Enum.KeyCode.Escape or input.KeyCode == Enum.KeyCode.Backspace) and nil or input.KeyCode
+				if State.ListeningForBind == "SILENT" then
+					State.SilentAimKey = kc
+					if silentBindBtn then silentBindBtn.Text = FormatBind(kc) end
+				elseif State.ListeningForBind == "SHOOT" then
+					State.AutoShootKey = kc
+					if shootBindBtn then shootBindBtn.Text = FormatBind(kc) end
+				end
+				State.ListeningForBind = nil
+				SaveConfig()
+			end
+			return
+		end
+		if gameProcessed or IsPlayerTypingInChatOrBox() then return end
+		if input.UserInputType == Enum.UserInputType.Keyboard then
+			if State.SilentAimKey and input.KeyCode == State.SilentAimKey then
+				State.SilentAimEnabled = not State.SilentAimEnabled
+				fovRing.Visible = State.ShowFovCircle
+				RefreshHeaderStrip()
+				SaveConfig()
+				if UI.RefreshPvpControls then UI.RefreshPvpControls() end
+			elseif State.AutoShootKey and input.KeyCode == State.AutoShootKey then
+				State.AutoShootEnabled = not State.AutoShootEnabled
+				RefreshHeaderStrip()
+				SaveConfig()
+				if UI.RefreshPvpControls then UI.RefreshPvpControls() end
+			end
+		end
+	end)
+
+	local LastEspTick = 0
+	RunService.RenderStepped:Connect(function()
+		if not IsCurrentInstance() then return end
+		if not ScreenGui or not ScreenGui.Parent then ClearAllEsp(); return end
+		Camera = workspace.CurrentCamera
+		local typingInChat = IsPlayerTypingInChatOrBox()
+
+		fovRing.Visible = State.ShowFovCircle
+		fovRing.Size = UDim2.new(0, State.FovRadius * 2, 0, State.FovRadius * 2)
+
+		local now = os.clock()
+		if (now - LastEspTick) >= 0.12 then
+			LastEspTick = now
+			if State.EspEnabled then
+				for plr in pairs(ESP.Players) do
+					if not plr.Parent then RemovePlayerEsp(plr) end
+				end
+				for _, plr in ipairs(Players:GetPlayers()) do
+					if plr ~= LocalPlayer then EnsurePlayerEsp(plr) end
+				end
+			elseif next(ESP.Players) ~= nil then
+				for plr in pairs(ESP.Players) do RemovePlayerEsp(plr) end
+			end
+		end
+
+		if State.AutoShootEnabled and not typingInChat then
+			TryAutoShoot(nil, nil)
+		end
+	end)
+
+	task.spawn(function()
+		while IsCurrentInstance() and ScreenGui.Parent do
+			if Config.AutoOpenAndSkip then
+				StepInstantCrate()
+				if UI.CrateStatus then UI.CrateStatus.Text = State.Crate.LastAction end
+			end
+			task.wait(0.25)
+		end
+	end)
+end)
+
+if not uiOk then
+	warn("[PVP-HUB] UI init failed:", tostring(uiErr))
+end
