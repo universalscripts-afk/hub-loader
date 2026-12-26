@@ -1,5 +1,5 @@
 -- ==========================================
---  ARABSPIN PVP HUB (MERGED UI + PVP LOGIC + FLOATING BUTTONS)
+--  ARABSPIN PVP HUB (MERGED UI + PVP LOGIC + FLOATING BUTTONS + MAP CLICK-TP)
 --  Tabs: PVP | BUTTONS | TP | CRATE | ESP | CONFIG
 -- ==========================================
 
@@ -104,15 +104,17 @@ local Config = {
 	AutoOpenAndSkip = false,
 	PerRoleCooldown = 0.25,
 	SaveFileName = "PvpDarkHub_Config.json",
+	AirDropFallbackPos = Vector3.new(1010.70, 8.90, -432.80),
+	MapRayStartY = 500,
+	MapRayDepth = 1000,
+	MapLiftY = 3.0,
 	Locations = {
-		{ Name = "Omega Green House", CFrame = CFrame.new(142.0, 260.6, 48.0), Path = { "Workspace", "Map", "OmegaGreenhouse", "Glass" } },
-		{ Name = "E Sht", CFrame = CFrame.new(752.4, 252.5, -283.5), Path = { "Workspace", "Map", "NPCs", "BasketballCourtDealer" } },
-		{ Name = "Pawn Shop", CFrame = CFrame.new(1175.47, 254.95, -568.12) },
-		{ Name = "Gun Store", CFrame = CFrame.new(-206.20, 255.02, -220.00) },
-		{ Name = "Car Shop", CFrame = CFrame.new(121.26, 255.19, 507.06) },
-		{ Name = "Jacks Hardware", CFrame = CFrame.new(-119.22, 254.96, 153.43) },
-		{ Name = "Fish Selling", CFrame = CFrame.new(-275.06, 255.99, 400.62) },
-		{ Name = "Limited Time Shop", CFrame = CFrame.new(1544.97, 254.89, -685.29) },
+		{ Name = "Energy Bar", CFrame = CFrame.new(596.56, 8.55, 600.67), ClosestBasketCourt = true },
+		{ Name = "Pawn Shop", CFrame = CFrame.new(777.36, 12.79, 52.06) },
+		{ Name = "Gun Store", CFrame = CFrame.new(736.97, 12.79, -278.07) },
+		{ Name = "Car Shop", CFrame = CFrame.new(587.80, 12.79, -270.61) },
+		{ Name = "ARB Hardware", CFrame = CFrame.new(731.22, 12.79, 52.74) },
+		{ Name = "Pharmacy", CFrame = CFrame.new(204.31, 13.32, 38.83) },
 	},
 }
 
@@ -145,6 +147,10 @@ local State = {
 	},
 	Whitelist = {},
 	SavedDeathCFrame = nil,
+	MapTpEnabled = false,
+	MapCalMode = nil, -- nil | "A" | "B"
+	MapCalA = nil, -- { u, v, x, z }
+	MapCalB = nil, -- { u, v, x, z }
 	Crate = {
 		LastAction = "Idle",
 		BuyCount = 0,
@@ -255,6 +261,8 @@ local function SaveConfig()
 			ShowAutoShootButton = State.ShowAutoShootButton,
 			ButtonPositions = State.ButtonPositions,
 			Whitelist = State.Whitelist,
+			MapCalA = State.MapCalA,
+			MapCalB = State.MapCalB,
 		})
 	end)
 	if not okEncode or not jsonStr then return false end
@@ -296,6 +304,8 @@ local function LoadConfig()
 	if typeof(data.ShowSilentAimButton) == "boolean" then State.ShowSilentAimButton = data.ShowSilentAimButton end
 	if typeof(data.ShowWallCheckButton) == "boolean" then State.ShowWallCheckButton = data.ShowWallCheckButton end
 	if typeof(data.ShowAutoShootButton) == "boolean" then State.ShowAutoShootButton = data.ShowAutoShootButton end
+	if typeof(data.MapCalA) == "table" and type(data.MapCalA.u) == "number" then State.MapCalA = data.MapCalA end
+	if typeof(data.MapCalB) == "table" and type(data.MapCalB.u) == "number" then State.MapCalB = data.MapCalB end
 	if typeof(data.ButtonPositions) == "table" then
 		for k, pos in pairs(data.ButtonPositions) do
 			if typeof(pos) == "table" and typeof(pos.y) == "number" then
@@ -1042,6 +1052,116 @@ local function TeleportToCFrame(targetCFrame)
 	return true
 end
 
+local function FindAirDropTarget()
+	local _, hrp = GetCharacterParts(LocalPlayer)
+	local bestCf, bestDist = nil, math.huge
+
+	local function consider(inst)
+		if not inst or inst.Name ~= "AirDrop" then return end
+		local cf = nil
+		if inst:IsA("BasePart") then
+			cf = inst.CFrame
+		elseif inst:IsA("Model") then
+			local hit = inst:FindFirstChild("Hit")
+			if hit and hit:IsA("BasePart") then
+				cf = hit.CFrame
+			else
+				local ok, pivot = pcall(function() return inst:GetPivot() end)
+				if ok then cf = pivot end
+			end
+		end
+		if cf then
+			local dist = hrp and (cf.Position - hrp.Position).Magnitude or 0
+			if not bestCf or dist < bestDist then
+				bestCf, bestDist = cf, dist
+			end
+		end
+	end
+
+	local direct = workspace:FindFirstChild("AirDrop")
+	if direct then consider(direct) end
+	if not bestCf then
+		for _, desc in ipairs(workspace:GetDescendants()) do
+			if desc.Name == "AirDrop" then
+				consider(desc)
+			end
+		end
+	end
+
+	return bestCf, bestDist
+end
+
+local function TpToAirDrop()
+	local cf, dist = FindAirDropTarget()
+	if not cf then
+		return false, "No AirDrop"
+	end
+	local ok = TeleportToCFrame(cf * CFrame.new(0, 3.5, 0))
+	return ok, ok and string.format("AirDrop (%.0fM)", dist) or "Failed TP"
+end
+
+-- ==========================================
+-- MAP CLICK-TO-TP (CALIBRATED UV -> WORLD)
+-- ==========================================
+local function FindMapGuiObject()
+	local best, bestArea = nil, 0
+	for _, root in ipairs({ PlayerGui, UiParent }) do
+		if root then
+			for _, gui in ipairs(root:GetChildren()) do
+				if gui.Name ~= "ArabSpinPvpHubUI" then
+					for _, d in ipairs(gui:GetDescendants()) do
+						if d:IsA("GuiObject") and d.Visible then
+							local n = string.lower(d.Name)
+							if string.find(n, "map", 1, true) then
+								local sz = d.AbsoluteSize
+								local area = sz.X * sz.Y
+								if sz.X > 140 and sz.Y > 110 and area > bestArea then
+									bestArea = area
+									best = d
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+	return best
+end
+
+local function MapUVToWorldXZ(u, v)
+	if State.MapCalA and State.MapCalB then
+		local du = State.MapCalB.u - State.MapCalA.u
+		local dv = State.MapCalB.v - State.MapCalA.v
+		local tx = math.abs(du) > 1e-4 and ((u - State.MapCalA.u) / du) or 0.5
+		local tz = math.abs(dv) > 1e-4 and ((v - State.MapCalA.v) / dv) or 0.5
+		local x = State.MapCalA.x + (State.MapCalB.x - State.MapCalA.x) * tx
+		local z = State.MapCalA.z + (State.MapCalB.z - State.MapCalA.z) * tz
+		return x, z
+	end
+	return (u - 0.5) * 1400, (v - 0.5) * 1400
+end
+
+local function RaycastMapGroundY(x, z)
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	if LocalPlayer.Character then
+		params.FilterDescendantsInstances = { LocalPlayer.Character }
+	end
+	local hit = workspace:Raycast(Vector3.new(x, Config.MapRayStartY, z), Vector3.new(0, -Config.MapRayDepth, 0), params)
+	if hit then
+		return hit.Position.Y + Config.MapLiftY, true
+	end
+	return 20, false
+end
+
+local function GetMapCalSummary()
+	local a = State.MapCalA and "A:OK" or "A:--"
+	local b = State.MapCalB and "B:OK" or "B:--"
+	local mode = State.MapCalMode and (" [Pick " .. State.MapCalMode .. "]") or ""
+	return a .. " " .. b .. mode
+end
+
 local CachedSafeBeacons = nil
 local CachedSafeBeaconsTime = 0
 
@@ -1193,12 +1313,43 @@ local function ResolvePathList(pathList)
 	return cur
 end
 
+local function GetClosestBasketCourtCFrame(fallbackCf)
+	local _, hrp = GetCharacterParts(LocalPlayer)
+	local originPos = hrp and hrp.Position or (fallbackCf and fallbackCf.Position) or Vector3.new(596.56, 8.55, 600.67)
+	local places = ResolvePathList({ "Workspace", "Map", "City", "Places" })
+	if not places then return fallbackCf end
+
+	local bestCf, bestDist = nil, math.huge
+	for _, desc in ipairs(places:GetDescendants()) do
+		if desc.Name == "BasketCourt" then
+			local cf = nil
+			if desc:IsA("Model") then
+				local ok, pivot = pcall(function() return desc:GetPivot() end)
+				if ok then cf = pivot end
+			elseif desc:IsA("BasePart") then
+				cf = desc.CFrame
+			end
+			if cf then
+				local d = (cf.Position - originPos).Magnitude
+				if d < bestDist then
+					bestDist, bestCf = d, cf
+				end
+			end
+		end
+	end
+	return bestCf or fallbackCf
+end
+
 local function GetLocationCFrame(loc)
+	if loc.ClosestBasketCourt then
+		local courtCf = GetClosestBasketCourtCFrame(loc.CFrame)
+		return courtCf * CFrame.new(0, 2.5, 0)
+	end
 	if loc.Path then
 		local inst = ResolvePathList(loc.Path)
 		if inst then
-			if inst:IsA("BasePart") then return inst.CFrame
-			elseif inst:IsA("Model") then return inst:GetPivot() end
+			if inst:IsA("BasePart") then return inst.CFrame * CFrame.new(0, 2.5, 0)
+			elseif inst:IsA("Model") then return inst:GetPivot() * CFrame.new(0, 2.5, 0) end
 		end
 	end
 	return loc.CFrame * CFrame.new(0, 2.5, 0)
@@ -1420,7 +1571,7 @@ local function RefreshEsp()
 end
 
 -- ==========================================
--- NEAREST ATM TELEPORT
+-- NEAREST ATM TELEPORT (FIXED OUTWARD OFFSET)
 -- ==========================================
 local BlockedNames = { "hood", "strip", "screen", "light", "sign", "wire", "atms" }
 local function IsBlockedName(lowerName)
@@ -1527,28 +1678,53 @@ local function GetNearestAtmTarget(originPos)
 	return best, bestDist
 end
 
+local function ComputeSafeAtmStandCFrame(atmCf, playerPos)
+	local atmPos = atmCf.Position
+	local candidates = {
+		atmPos + (atmCf.LookVector * 4.2),
+		atmPos - (atmCf.LookVector * 4.2),
+		atmPos + (atmCf.RightVector * 4.2),
+		atmPos - (atmCf.RightVector * 4.2),
+	}
+
+	local rayParams = RaycastParams.new()
+	rayParams.FilterType = Enum.RaycastFilterType.Exclude
+	if LocalPlayer.Character then
+		rayParams.FilterDescendantsInstances = { LocalPlayer.Character }
+	end
+
+	local bestPos = atmPos + (atmCf.LookVector * 4.2)
+	local bestScore = -math.huge
+
+	for _, cand in ipairs(candidates) do
+		local probeOrigin = Vector3.new(cand.X, atmPos.Y + 2.5, cand.Z)
+		local hit = workspace:Raycast(atmPos + Vector3.new(0, 1.5, 0), probeOrigin - (atmPos + Vector3.new(0, 1.5, 0)), rayParams)
+		local blocked = hit ~= nil
+		local distToPlayer = playerPos and (cand - playerPos).Magnitude or 0
+		local score = (blocked and -1000 or 0) - (distToPlayer * 0.1)
+		if score > bestScore then
+			bestScore = score
+			bestPos = cand
+		end
+	end
+
+	local standPos = Vector3.new(bestPos.X, atmPos.Y + 1.2, bestPos.Z)
+	return CFrame.lookAt(standPos, Vector3.new(atmPos.X, standPos.Y, atmPos.Z))
+end
+
 local function TpToNearestAtm()
-	local _, hrp, hum = GetCharacterParts(LocalPlayer)
+	local _, hrp = GetCharacterParts(LocalPlayer)
 	if not hrp then return false, "No character" end
 	local best, dist = GetNearestAtmTarget(hrp.Position)
 	if not best then return false, "No ATM found" end
-	local targetCf = best.TriggerCFrame or best.CFrame
-	if hum then hum.Sit = true end
-	hrp.AssemblyLinearVelocity = Vector3.zero
-	hrp.AssemblyAngularVelocity = Vector3.zero
-	hrp.CFrame = targetCf
-	if hum then
-		task.wait(0.08)
-		if hum and hum.Parent and hum.Health > 0 then
-			hum.Sit = false
-			hum:ChangeState(Enum.HumanoidStateType.GettingUp)
-		end
-	end
-	return true, string.format("ATM (%.0fM)", dist)
+	local baseCf = best.TriggerCFrame or best.CFrame
+	local standCf = ComputeSafeAtmStandCFrame(baseCf, hrp.Position)
+	local ok = TeleportToCFrame(standCf)
+	return ok, ok and string.format("ATM (%.0fM)", dist) or "Failed TP"
 end
 
 -- ==========================================
--- CRATE AUTO BUY & SKIP
+-- CRATE AUTO OPEN & SKIP
 -- ==========================================
 local CachedCrateContainer = nil
 
@@ -1562,6 +1738,11 @@ local function GetCrateScanRoots()
 	return roots
 end
 
+local function NormalizeCrateText(rawText)
+	local cleaned = string.lower(string.gsub(tostring(rawText or ""), "^%s*(.-)%s*$", "%1"))
+	return string.gsub(cleaned, "%s+", " ")
+end
+
 local function FindCrateContainer()
 	if CachedCrateContainer and CachedCrateContainer.Parent then return CachedCrateContainer end
 	for _, root in ipairs(GetCrateScanRoots()) do
@@ -1569,8 +1750,8 @@ local function FindCrateContainer()
 			if child.Name ~= "ArabSpinPvpHubUI" and (child:IsA("ScreenGui") or child:IsA("Frame")) then
 				for _, desc in ipairs(child:GetDescendants()) do
 					if desc:IsA("TextLabel") or desc:IsA("TextButton") then
-						local t = string.lower(string.gsub(tostring(desc.Text or ""), "^%s*(.-)%s*$", "%1"))
-						if t == "skip" or t == "buy" then
+						local t = NormalizeCrateText(desc.Text)
+						if t == "skip" or t == "open it" or string.find(t, "open it", 1, true) then
 							CachedCrateContainer = child
 							return child
 						end
@@ -1651,40 +1832,40 @@ local function FastPressCrate(el)
 end
 
 local function FindCrateTargetsFast()
-	local skipTarget, buyTarget
+	local skipTarget, openTarget
 	local container = FindCrateContainer()
 	if not container then return nil, nil end
 
 	for _, desc in ipairs(container:GetDescendants()) do
 		if (desc:IsA("TextButton") or desc:IsA("TextLabel")) and IsCrateTargetVisible(desc) then
-			local txt = string.lower(string.gsub(tostring(desc.Text or ""), "^%s*(.-)%s*$", "%1"))
+			local txt = NormalizeCrateText(desc.Text)
 			if txt == "skip" and not skipTarget then
 				skipTarget = desc:IsA("GuiButton") and desc or (desc.Parent and desc.Parent:IsA("GuiObject") and desc.Parent or desc)
-			elseif txt == "buy" and not buyTarget then
-				buyTarget = (not desc:IsA("GuiButton") and desc.Parent and desc.Parent:IsA("GuiObject")) and desc.Parent or desc
+			elseif (txt == "open it" or string.find(txt, "open it", 1, true)) and not openTarget then
+				openTarget = desc:IsA("GuiButton") and desc or (desc.Parent and desc.Parent:IsA("GuiObject") and desc.Parent or desc)
 			end
-			if skipTarget and buyTarget then break end
+			if skipTarget and openTarget then break end
 		end
 	end
 
-	if not skipTarget and not buyTarget then CachedCrateContainer = nil end
-	return skipTarget, buyTarget
+	if not skipTarget and not openTarget then CachedCrateContainer = nil end
+	return skipTarget, openTarget
 end
 
 local function StepInstantCrate()
 	local now = os.clock()
-	local skipBtn, buyBtn = FindCrateTargetsFast()
+	local skipBtn, openBtn = FindCrateTargetsFast()
 	if skipBtn and (now - State.Crate.LastSkipClock) >= Config.PerRoleCooldown and FastPressCrate(skipBtn) then
 		State.Crate.LastSkipClock = now
 		State.Crate.SkipCount += 1
-		State.Crate.LastAction = string.format("Buy:%d | Skip:%d (Skip)", State.Crate.BuyCount, State.Crate.SkipCount)
+		State.Crate.LastAction = string.format("Open:%d | Skip:%d (Skip)", State.Crate.BuyCount, State.Crate.SkipCount)
 		RefreshHeaderStrip()
 		return
 	end
-	if buyBtn and (now - State.Crate.LastBuyClock) >= Config.PerRoleCooldown and FastPressCrate(buyBtn) then
+	if openBtn and (now - State.Crate.LastBuyClock) >= Config.PerRoleCooldown and FastPressCrate(openBtn) then
 		State.Crate.LastBuyClock = now
 		State.Crate.BuyCount += 1
-		State.Crate.LastAction = string.format("Buy:%d | Skip:%d (Buy)", State.Crate.BuyCount, State.Crate.SkipCount)
+		State.Crate.LastAction = string.format("Open:%d | Skip:%d (Open it)", State.Crate.BuyCount, State.Crate.SkipCount)
 		RefreshHeaderStrip()
 	end
 end
@@ -1850,6 +2031,7 @@ local uiOk, uiErr = pcall(function()
 		State.AutoShootEnabled = false
 		State.EspEnabled = false
 		State.WeaponEspEnabled = false
+		State.MapTpEnabled = false
 		Config.AutoOpenAndSkip = false
 		ClearAllEsp()
 		ScreenGui:Destroy()
@@ -1975,6 +2157,7 @@ local uiOk, uiErr = pcall(function()
 		if State.AutoShootEnabled then table.insert(lines, "• Auto Shoot") end
 		if State.EspEnabled then table.insert(lines, "• Player ESP") end
 		if State.WeaponEspEnabled then table.insert(lines, "• Weapon ESP") end
+		if State.MapTpEnabled then table.insert(lines, "• Map TP") end
 		if Config.AutoOpenAndSkip then table.insert(lines, "• Auto Crate") end
 		sideActiveBody.Text = (#lines > 0) and table.concat(lines, "\n") or "All off"
 	end
@@ -2603,10 +2786,131 @@ local uiOk, uiErr = pcall(function()
 				end
 			end,
 		},
+		{
+			text = "TP AirDrop",
+			color = Palette.AccentIndigo,
+			onClick = function(btn)
+				local _, msg = TpToAirDrop()
+				if msg then
+					btn.Text = msg
+					task.delay(1.2, function() if btn and btn.Parent then btn.Text = "TP AirDrop" end end)
+				end
+			end,
+		},
 	}, 1)
 
+	local mapCard = Instance.new("Frame")
+	mapCard.LayoutOrder = 2
+	mapCard.Size = UDim2.new(1, 0, 0, 68)
+	mapCard.Parent = pages.TP
+	StyleCard(mapCard)
+
+	local mapTitle = Instance.new("TextLabel")
+	mapTitle.Size = UDim2.new(1, -16, 0, 15)
+	mapTitle.Position = UDim2.new(0, 10, 0, 5)
+	mapTitle.BackgroundTransparency = 1
+	mapTitle.Font = Enum.Font.GothamBold
+	mapTitle.TextSize = 10.5
+	mapTitle.TextXAlignment = Enum.TextXAlignment.Left
+	mapTitle.TextColor3 = Palette.TextLight
+	mapTitle.ZIndex = 5
+	mapTitle.Text = "Map Click-TP"
+	mapTitle.Parent = mapCard
+
+	local mapStatusLbl = Instance.new("TextLabel")
+	mapStatusLbl.Size = UDim2.new(1, -16, 0, 14)
+	mapStatusLbl.Position = UDim2.new(0, 10, 0, 19)
+	mapStatusLbl.BackgroundTransparency = 1
+	mapStatusLbl.Font = Enum.Font.Gotham
+	mapStatusLbl.TextSize = 9
+	mapStatusLbl.TextXAlignment = Enum.TextXAlignment.Left
+	mapStatusLbl.TextTruncate = Enum.TextTruncate.AtEnd
+	mapStatusLbl.TextColor3 = Palette.TextMuted
+	mapStatusLbl.ZIndex = 5
+	mapStatusLbl.Text = GetMapCalSummary()
+	mapStatusLbl.Parent = mapCard
+	UI.MapCalStatus = mapStatusLbl
+
+	local mapToggleBtn = Instance.new("TextButton")
+	mapToggleBtn.Size = UDim2.new(0.28, -4, 0, 22)
+	mapToggleBtn.Position = UDim2.new(0, 8, 0, 39)
+	mapToggleBtn.BorderSizePixel = 0
+	mapToggleBtn.Font = Enum.Font.GothamBold
+	mapToggleBtn.TextSize = 8.5
+	mapToggleBtn.TextColor3 = Palette.TextLight
+	mapToggleBtn.ZIndex = 6
+	mapToggleBtn.Parent = mapCard
+	Instance.new("UICorner", mapToggleBtn).CornerRadius = UDim.new(1, 0)
+
+	local calABtn = Instance.new("TextButton")
+	calABtn.Size = UDim2.new(0.24, -4, 0, 22)
+	calABtn.Position = UDim2.new(0.28, 2, 0, 39)
+	calABtn.BackgroundColor3 = Palette.AccentGreen
+	calABtn.BorderSizePixel = 0
+	calABtn.Font = Enum.Font.GothamBold
+	calABtn.TextSize = 8.5
+	calABtn.TextColor3 = Palette.TextLight
+	calABtn.Text = "Set A"
+	calABtn.ZIndex = 6
+	calABtn.Parent = mapCard
+	Instance.new("UICorner", calABtn).CornerRadius = UDim.new(1, 0)
+
+	local calBBtn = Instance.new("TextButton")
+	calBBtn.Size = UDim2.new(0.24, -4, 0, 22)
+	calBBtn.Position = UDim2.new(0.52, 2, 0, 39)
+	calBBtn.BackgroundColor3 = Palette.AccentGreen
+	calBBtn.BorderSizePixel = 0
+	calBBtn.Font = Enum.Font.GothamBold
+	calBBtn.TextSize = 8.5
+	calBBtn.TextColor3 = Palette.TextLight
+	calBBtn.Text = "Set B"
+	calBtn.ZIndex = 6
+	calBBtn.Parent = mapCard
+	Instance.new("UICorner", calBBtn).CornerRadius = UDim.new(1, 0)
+
+	local clearMapBtn = Instance.new("TextButton")
+	clearMapBtn.Size = UDim2.new(0.24, -6, 0, 22)
+	clearMapBtn.Position = UDim2.new(0.76, 2, 0, 39)
+	clearMapBtn.BackgroundColor3 = Palette.NavActiveBg
+	clearMapBtn.BorderSizePixel = 0
+	clearMapBtn.Font = Enum.Font.GothamBold
+	clearMapBtn.TextSize = 8.5
+	clearMapBtn.TextColor3 = Palette.TextLight
+	clearMapBtn.Text = "Reset"
+	clearMapBtn.ZIndex = 6
+	clearMapBtn.Parent = mapCard
+	Instance.new("UICorner", clearMapBtn).CornerRadius = UDim.new(1, 0)
+
+	local function RefreshMapTpUI()
+		mapToggleBtn.Text = State.MapTpEnabled and "Map TP: ON" or "Map TP: OFF"
+		mapToggleBtn.BackgroundColor3 = State.MapTpEnabled and Palette.BtnGreen or Palette.AccentRed
+		if UI.MapCalStatus then
+			UI.MapCalStatus.Text = GetMapCalSummary()
+		end
+	end
+	RefreshMapTpUI()
+
+	mapToggleBtn.MouseButton1Click:Connect(function()
+		State.MapTpEnabled = not State.MapTpEnabled
+		RefreshMapTpUI()
+		RefreshHeaderStrip()
+	end)
+	calABtn.MouseButton1Click:Connect(function()
+		State.MapCalMode = "A"
+		RefreshMapTpUI()
+	end)
+	calBBtn.MouseButton1Click:Connect(function()
+		State.MapCalMode = "B"
+		RefreshMapTpUI()
+	end)
+	clearMapBtn.MouseButton1Click:Connect(function()
+		State.MapCalA, State.MapCalB, State.MapCalMode = nil, nil, nil
+		RefreshMapTpUI()
+		SaveConfig()
+	end)
+
 	local deathCard = Instance.new("Frame")
-	deathCard.LayoutOrder = 2
+	deathCard.LayoutOrder = 3
 	deathCard.Size = UDim2.new(1, 0, 0, 44)
 	deathCard.Parent = pages.TP
 	StyleCard(deathCard)
@@ -2650,10 +2954,10 @@ local uiOk, uiErr = pcall(function()
 				deathVal.Text = "NONE"
 			end,
 		},
-	}, 3)
+	}, 4)
 
 	local locCard = Instance.new("Frame")
-	locCard.LayoutOrder = 4
+	locCard.LayoutOrder = 5
 	locCard.Size = UDim2.new(1, 0, 0, 118)
 	locCard.Parent = pages.TP
 	StyleCard(locCard)
@@ -2670,18 +2974,25 @@ local uiOk, uiErr = pcall(function()
 	locTitle.Text = "Map Locations"
 	locTitle.Parent = locCard
 
-	local locGridHolder = Instance.new("Frame")
+	local locGridHolder = Instance.new("ScrollingFrame")
 	locGridHolder.Size = UDim2.new(1, -16, 0, 88)
 	locGridHolder.Position = UDim2.new(0, 8, 0, 24)
 	locGridHolder.BackgroundTransparency = 1
+	locGridHolder.BorderSizePixel = 0
+	locGridHolder.ScrollBarThickness = 2
+	locGridHolder.CanvasSize = UDim2.new(0, 0, 0, 0)
 	locGridHolder.ZIndex = 5
 	locGridHolder.Parent = locCard
 
 	local locGrid = Instance.new("UIGridLayout")
-	locGrid.CellSize = UDim2.new(0.5, -3, 0, 20)
-	locGrid.CellPadding = UDim2.new(0, 6, 0, 2)
+	locGrid.CellSize = UDim2.new(0.5, -3, 0, 22)
+	locGrid.CellPadding = UDim2.new(0, 6, 0, 4)
 	locGrid.SortOrder = Enum.SortOrder.LayoutOrder
 	locGrid.Parent = locGridHolder
+
+	locGrid:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function()
+		locGridHolder.CanvasSize = UDim2.new(0, 0, 0, locGrid.AbsoluteContentSize.Y + 4)
+	end)
 
 	for idx, loc in ipairs(Config.Locations) do
 		local b = Instance.new("TextButton")
@@ -2699,7 +3010,7 @@ local uiOk, uiErr = pcall(function()
 		b.MouseButton1Click:Connect(function() TeleportToCFrame(GetLocationCFrame(loc)) end)
 	end
 
-	local _, tpPlayerScroll = MakeListCard(pages.TP, "Players (TP Behind)", "Tap a player to teleport 3 studs behind", isMobile and 70 or 86, 5)
+	local _, tpPlayerScroll = MakeListCard(pages.TP, "Players (TP Behind)", "Tap a player to teleport 3 studs behind", isMobile and 70 or 86, 6)
 
 	-- 4. CRATE PAGE
 	local crateCard = Instance.new("Frame")
@@ -2734,7 +3045,7 @@ local uiOk, uiErr = pcall(function()
 	UI.CrateStatus = crateVal
 
 	local _, setCrateSwitch = MakeSwitchCard(
-		pages.CRATE, "Instant Buy & Skip", "Auto-press visible Buy and Skip crate prompts",
+		pages.CRATE, "Instant Open & Skip", "Auto-press visible Open it and Skip crate buttons",
 		Config.AutoOpenAndSkip, nil, 2,
 		function()
 			Config.AutoOpenAndSkip = not Config.AutoOpenAndSkip
@@ -2763,7 +3074,7 @@ local uiOk, uiErr = pcall(function()
 			color = Palette.NavActiveBg,
 			onClick = function()
 				State.Crate.BuyCount, State.Crate.SkipCount = 0, 0
-				State.Crate.LastAction = Config.AutoOpenAndSkip and "Buy:0 | Skip:0" or "Idle"
+				State.Crate.LastAction = Config.AutoOpenAndSkip and "Open:0 | Skip:0" or "Idle"
 				crateVal.Text = State.Crate.LastAction
 				RefreshHeaderStrip()
 			end,
@@ -3062,6 +3373,7 @@ local uiOk, uiErr = pcall(function()
 		setFpsBoostSwitch(State.FpsBoostEnabled)
 		if silentBindBtn then silentBindBtn.Text = FormatBind(State.SilentAimKey) end
 		if shootBindBtn then shootBindBtn.Text = FormatBind(State.AutoShootKey) end
+		RefreshMapTpUI()
 		RefreshAllFloatingButtons()
 	end
 
@@ -3137,6 +3449,37 @@ local uiOk, uiErr = pcall(function()
 			local nw, nh = ComputeWindowGeometry(cam.ViewportSize, isMobile)
 			WIN_W, WIN_H = nw, nh
 			window.Size = UDim2.new(0, WIN_W, 0, WIN_H)
+		end)
+	end
+
+	-- AirDrop: show a TP button only while an AirDrop exists
+	do
+		local dropBtn = Instance.new("TextButton")
+		dropBtn.Name = "AirDropTP"
+		dropBtn.AnchorPoint = Vector2.new(0.5, 0)
+		dropBtn.Position = UDim2.new(0.5, -175, 0, 60)
+		dropBtn.Size = UDim2.new(0, 150, 0, 40)
+		dropBtn.BackgroundColor3 = Palette.AccentIndigo
+		dropBtn.BorderSizePixel = 0
+		dropBtn.Font = Enum.Font.GothamBold
+		dropBtn.TextSize = 12
+		dropBtn.TextColor3 = Palette.TextLight
+		dropBtn.Visible = false
+		dropBtn.ZIndex = 210
+		dropBtn.Parent = floatingLayer
+		Instance.new("UICorner", dropBtn).CornerRadius = UDim.new(1, 0)
+
+		dropBtn.MouseButton1Click:Connect(function()
+			TpToAirDrop()
+		end)
+
+		task.spawn(function()
+			while IsCurrentInstance() and ScreenGui.Parent do
+				local cf, dist = FindAirDropTarget()
+				dropBtn.Visible = cf ~= nil
+				if cf then dropBtn.Text = string.format("TP AirDrop (%.0f)", dist) end
+				task.wait(1)
+			end
 		end)
 	end
 
@@ -3221,6 +3564,41 @@ local uiOk, uiErr = pcall(function()
 
 	UserInputService.InputBegan:Connect(function(input, gameProcessed)
 		if not IsCurrentInstance() or not ScreenGui or not ScreenGui.Parent then return end
+
+		if IsPointerDownInput(input) then
+			local mapGui = FindMapGuiObject()
+			if mapGui and mapGui.Visible then
+				local mp = UserInputService:GetMouseLocation()
+				local pos, size = mapGui.AbsolutePosition, mapGui.AbsoluteSize
+				if mp.X >= pos.X and mp.X <= pos.X + size.X and mp.Y >= pos.Y and mp.Y <= pos.Y + size.Y then
+					local u = math.clamp((mp.X - pos.X) / math.max(1, size.X), 0, 1)
+					local v = math.clamp((mp.Y - pos.Y) / math.max(1, size.Y), 0, 1)
+					local _, hrp = GetCharacterParts(LocalPlayer)
+					if State.MapCalMode == "A" and hrp then
+						State.MapCalA = { u = u, v = v, x = hrp.Position.X, z = hrp.Position.Z }
+						State.MapCalMode = nil
+						RefreshMapTpUI()
+						SaveConfig()
+						return
+					elseif State.MapCalMode == "B" and hrp then
+						State.MapCalB = { u = u, v = v, x = hrp.Position.X, z = hrp.Position.Z }
+						State.MapCalMode = nil
+						RefreshMapTpUI()
+						SaveConfig()
+						return
+					elseif State.MapTpEnabled and not gameProcessed then
+						local wx, wz = MapUVToWorldXZ(u, v)
+						local wy = RaycastMapGroundY(wx, wz)
+						TeleportToCFrame(CFrame.new(wx, wy, wz))
+						if UI.MapCalStatus then
+							UI.MapCalStatus.Text = string.format("TP %.0f, %.0f, %.0f", wx, wy, wz)
+						end
+						return
+					end
+				end
+			end
+		end
+
 		if isMobile then return end
 		if State.ListeningForBind then
 			if input.UserInputType == Enum.UserInputType.Keyboard then
