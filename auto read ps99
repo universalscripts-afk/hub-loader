@@ -1,0 +1,156 @@
+-- PS99 auto trade accept
+-- Stop it with: getgenv().AutoTradeRun = nil
+
+local Players = game:GetService("Players")
+local GuiService = game:GetService("GuiService")
+local VIM = game:GetService("VirtualInputManager")
+
+local playerGui = Players.LocalPlayer:WaitForChild("PlayerGui")
+
+local SCAN_DELAY = 0.5   -- how often it looks for buttons
+local CLICK_DELAY = 0.8  -- pause after each click
+local RETRY_AFTER = 8    -- press again if the same button is still there
+
+-- only these exact button labels get pressed
+local WANTED = { yes = true, ready = true, confirm = true, ok = true, okay = true }
+
+local runId = {}
+getgenv().AutoTradeRun = runId -- running the script again replaces the old loop
+
+local function clean(text)
+    text = text:gsub("<[^>]->", "")
+    return (text:lower():gsub("[^%a]", ""))
+end
+
+local function isShown(obj)
+    while obj and obj ~= playerGui do
+        if obj:IsA("GuiObject") and not obj.Visible then return false end
+        if obj:IsA("ScreenGui") and not obj.Enabled then return false end
+        obj = obj.Parent
+    end
+    return true
+end
+
+-- safety: never press Yes/OK on popups that aren't about trading
+local function isTradeGui(screenGui)
+    for _, d in ipairs(screenGui:GetDescendants()) do
+        if (d:IsA("TextLabel") or d:IsA("TextButton"))
+            and d.Text:lower():find("trade") and isShown(d) then
+            return true
+        end
+    end
+    return false
+end
+
+local function findButtons()
+    local found = {}
+    for _, d in ipairs(playerGui:GetDescendants()) do
+        if d:IsA("TextLabel") or d:IsA("TextButton") then
+            local word = clean(d.Text)
+            if WANTED[word] then
+                local button = d:IsA("GuiButton") and d or d:FindFirstAncestorWhichIsA("GuiButton")
+                local screenGui = d:FindFirstAncestorWhichIsA("ScreenGui")
+                if button and screenGui and isShown(d) and isTradeGui(screenGui) then
+                    table.insert(found, { button = button, word = word, gui = screenGui })
+                end
+            end
+        end
+    end
+    return found
+end
+
+-- fire the button's own click event; fall back to a mouse click
+local function click(button, screenGui)
+    if firesignal and getconnections then
+        for _, name in ipairs({ "Activated", "MouseButton1Click", "MouseButton1Down", "MouseButton1Up" }) do
+            if #getconnections(button[name]) > 0 then
+                print("[AutoTrade] firing " .. name .. " on " .. button:GetFullName())
+                firesignal(button[name])
+                return
+            end
+        end
+    end
+    print("[AutoTrade] mouse clicking " .. button:GetFullName())
+    local pos = button.AbsolutePosition + button.AbsoluteSize / 2
+    if not screenGui.IgnoreGuiInset then
+        pos += GuiService:GetGuiInset()
+    end
+    VIM:SendMouseMoveEvent(pos.X, pos.Y, game)
+    task.wait(0.1)
+    VIM:SendMouseButtonEvent(pos.X, pos.Y, 0, true, game, 0)
+    task.wait(0.1)
+    VIM:SendMouseButtonEvent(pos.X, pos.Y, 0, false, game, 0)
+end
+
+-- debug: print each matching label once, even if it gets filtered out
+local seen = {}
+local function report()
+    for _, d in ipairs(playerGui:GetDescendants()) do
+        if not seen[d] and (d:IsA("TextLabel") or d:IsA("TextButton")) and isShown(d) then
+            local word = clean(d.Text)
+            if WANTED[word] or d.Text:lower():find("trade") or d.Text:lower():find("accept") then
+                seen[d] = true
+                print("[AutoTrade] sees '" .. d.Text .. "' at " .. d:GetFullName())
+            end
+        end
+    end
+end
+
+-- remember when items (icons) were last added to or removed from a trade window
+local changedAt, watched = {}, {}
+local function watch(screenGui)
+    if watched[screenGui] then return end
+    watched[screenGui] = true
+    local function changed(d)
+        if (d:IsA("ImageLabel") or d:IsA("ImageButton")) and d.Image ~= "" then
+            changedAt[screenGui] = os.clock()
+        end
+    end
+    screenGui.DescendantAdded:Connect(changed)
+    screenGui.DescendantRemoving:Connect(changed)
+end
+
+local function shouldPress(item, last)
+    if not last or last.word ~= item.word then return true end
+    if item.word == "ready" or item.word == "confirm" then
+        -- only again if the items changed, otherwise it could un-ready itself
+        local t = changedAt[item.gui]
+        return t ~= nil and t > last.time and os.clock() - t > 1.5
+    end
+    return os.clock() - last.time > RETRY_AFTER
+end
+
+task.spawn(function()
+    local pressed = {}
+    print("[AutoTrade] waiting for a trade...")
+
+    while getgenv().AutoTradeRun == runId do
+        local visibleNow = {}
+        report()
+
+        for _, item in ipairs(findButtons()) do
+            local key = item.button
+            visibleNow[key] = true
+            local last = pressed[key]
+
+            watch(item.gui)
+
+            if shouldPress(item, last) then
+                click(item.button, item.gui)
+                print("[AutoTrade] pressed " .. item.word)
+                task.wait(CLICK_DELAY)
+                pressed[key] = { word = item.word, time = os.clock() }
+                break -- rescan, the screen has probably changed
+            end
+        end
+
+        -- forget buttons that have gone, so the next trade works
+        for key in pairs(pressed) do
+            if not visibleNow[key] and not (key.Parent and isShown(key)) then
+                pressed[key] = nil
+            end
+        end
+
+        task.wait(SCAN_DELAY)
+    end
+end)
