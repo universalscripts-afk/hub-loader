@@ -1,0 +1,33 @@
+-- Combined Loader (ESP + Vapa v2)
+
+local Scripts = {
+    {
+        Name = "ESP",
+        Url  = "https://raw.githubusercontent.com/universalscripts-afk/hub-loader/refs/heads/main/esp",
+        DelayAfter = 0.5,
+    },
+    {
+        Name = "Vapa v2",
+        Url  = "https://raw.githubusercontent.com/Nickyangtpe/Vapa-v2/refs/heads/main/Vapav2-Arsenal.lua",
+        DelayAfter = 0,
+    },
+}
+
+for _, entry in ipairs(Scripts) do
+    local ok, err = pcall(function()
+        local source = game:HttpGet(entry.Url, true)
+        local chunk = loadstring(source)
+        if not chunk then
+            error("loadstring returned nil")
+        end
+        chunk()
+    end)
+
+    if not ok then
+        warn(string.format("[Loader] Failed to run %s: %s", entry.Name, tostring(err)))
+    end
+
+    if entry.DelayAfter and entry.DelayAfter > 0 then
+        task.wait(entry.DelayAfter)
+    end
+end
