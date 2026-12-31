@@ -154,3 +154,31 @@ task.spawn(function()
         task.wait(SCAN_DELAY)
     end
 end)
+
+-- every 10 minutes: walk 10 studs forward, then 10 back
+task.spawn(function()
+    while getgenv().AutoTradeRun == runId do
+        task.wait(600)
+        if getgenv().AutoTradeRun ~= runId then break end
+
+        local char = Players.LocalPlayer.Character
+        local humanoid = char and char:FindFirstChildOfClass("Humanoid")
+        local root = char and char:FindFirstChild("HumanoidRootPart")
+        if humanoid and root then
+            local start = root.Position
+            humanoid:MoveTo(start + root.CFrame.LookVector * 10)
+            humanoid.MoveToFinished:Wait()
+            task.wait(0.5)
+            humanoid:MoveTo(start)
+            print("[AutoTrade] walked forward and back")
+        end
+    end
+end)
+
+-- stop Roblox kicking you for being idle (walking by script doesn't count as input)
+if getgenv().AutoTradeIdle then getgenv().AutoTradeIdle:Disconnect() end
+getgenv().AutoTradeIdle = Players.LocalPlayer.Idled:Connect(function()
+    local VirtualUser = game:GetService("VirtualUser")
+    VirtualUser:CaptureController()
+    VirtualUser:ClickButton2(Vector2.new())
+end)
