@@ -37,7 +37,8 @@ local CONFIG_FILE = "freshlock_config.json"
 
 local Config = {
     LockEnabled          = false,
-    ToggleKey            = Enum.KeyCode.C,
+    ToggleKey            = Enum.UserInputType.MouseButton2, -- Default RMB2 (toggle on click)
+    ToggleKeyIsMouse     = true,
     WallCheck            = true,
     WallCheckKey         = Enum.KeyCode.B,
     UIToggleKey          = Enum.KeyCode.RightShift,
@@ -64,6 +65,108 @@ local Config = {
     SkipCrateEnabled     = true,
     DroppedMaxItems      = 20,
 }
+
+local function formatBindLabel(bind)
+    if typeof(bind) == "EnumItem" then
+        if bind == Enum.UserInputType.MouseButton2 then
+            return "RMB2"
+        elseif bind == Enum.UserInputType.MouseButton1 then
+            return "LMB"
+        end
+        return bind.Name
+    end
+    return tostring(bind)
+end
+
+local function isMouseBind(bind)
+    return bind == Enum.UserInputType.MouseButton1 or bind == Enum.UserInputType.MouseButton2
+end
+
+local function parseSavedBind(name, preferMouse)
+    if type(name) ~= "string" or name == "" then
+        return nil
+    end
+    if preferMouse or name == "MouseButton1" or name == "MouseButton2" then
+        local ok, enumVal = pcall(function()
+            return Enum.UserInputType[name]
+        end)
+        if ok and enumVal then
+            return enumVal
+        end
+    end
+    local okKey, keyVal = pcall(function()
+        return Enum.KeyCode[name]
+    end)
+    if okKey and keyVal then
+        return keyVal
+    end
+    return nil
+end
+
+local uiSyncCallbacks = {}
+
+local function syncAllUI()
+    for _, fn in ipairs(uiSyncCallbacks) do
+        pcall(fn)
+    end
+end
+
+local function loadConfigFile()
+    if typeof(readfile) ~= "function" then
+        return false, "No FS"
+    end
+    if typeof(isfile) == "function" and not isfile(CONFIG_FILE) then
+        return false, "Missing"
+    end
+
+    local ok, raw = pcall(function()
+        return readfile(CONFIG_FILE)
+    end)
+    if not ok or type(raw) ~= "string" or raw == "" then
+        return false, "ReadErr"
+    end
+
+    local decodedOk, data = pcall(function()
+        return HttpService:JSONDecode(raw)
+    end)
+    if not decodedOk or type(data) ~= "table" then
+        return false, "JsonErr"
+    end
+
+    if type(data.LockEnabled) == "boolean" then Config.LockEnabled = data.LockEnabled end
+    if type(data.WallCheck) == "boolean" then Config.WallCheck = data.WallCheck end
+    if type(data.ShowFOV) == "boolean" then Config.ShowFOV = data.ShowFOV end
+    if type(data.ShowStatusCard) == "boolean" then Config.ShowStatusCard = data.ShowStatusCard end
+    if type(data.TeamCheck) == "boolean" then Config.TeamCheck = data.TeamCheck end
+    if type(data.HighlightPlayers) == "boolean" then Config.HighlightPlayers = data.HighlightPlayers end
+    if type(data.ShowName) == "boolean" then Config.ShowName = data.ShowName end
+    if type(data.ShowDistance) == "boolean" then Config.ShowDistance = data.ShowDistance end
+    if type(data.WeaponESP) == "boolean" then Config.WeaponESP = data.WeaponESP end
+    if type(data.ShowHealth) == "boolean" then Config.ShowHealth = data.ShowHealth end
+    if type(data.DroppedESP) == "boolean" then Config.DroppedESP = data.DroppedESP end
+    if type(data.DroppedShowDist) == "boolean" then Config.DroppedShowDist = data.DroppedShowDist end
+    if type(data.SkipCrateEnabled) == "boolean" then Config.SkipCrateEnabled = data.SkipCrateEnabled end
+
+    if type(data.FOV) == "number" then Config.FOV = math.clamp(data.FOV, 30, 500) end
+    if type(data.Smoothness) == "number" then Config.Smoothness = math.clamp(data.Smoothness, 0.05, 1.0) end
+    if data.TargetPart == "HumanoidRootPart" or data.TargetPart == "Head" then
+        Config.TargetPart = data.TargetPart
+    end
+
+    local parsedToggle = parseSavedBind(data.ToggleKey, data.ToggleKeyIsMouse == true)
+    if parsedToggle then
+        Config.ToggleKey = parsedToggle
+        Config.ToggleKeyIsMouse = isMouseBind(parsedToggle)
+    end
+
+    local parsedWall = parseSavedBind(data.WallCheckKey, false)
+    if parsedWall and parsedWall.EnumType == Enum.KeyCode then
+        Config.WallCheckKey = parsedWall
+    end
+
+    syncAllUI()
+    return true, "Loaded"
+end
 
 local RarityColors = {
     Common    = Color3.fromRGB(255, 255, 255),
@@ -654,7 +757,7 @@ closeAllDropdowns = function()
     end
 end
 
-local function addInlineFeatureRow(parent, order, labelText, initialState, initialKey, onToggle, onBindClick)
+local function addInlineFeatureRow(parent, order, labelText, getState, getBindText, onToggle, onBindClick)
     local row = Instance.new("Frame")
     row.LayoutOrder = order
     row.Size = UDim2.new(1, 0, 0, 46)
@@ -691,7 +794,7 @@ local function addInlineFeatureRow(parent, order, labelText, initialState, initi
     keybindBtn.Font = Enum.Font.GothamBold
     keybindBtn.TextSize = 11
     keybindBtn.TextColor3 = Color3.fromRGB(24, 32, 46)
-    keybindBtn.Text = initialKey.Name
+    keybindBtn.Text = getBindText()
     keybindBtn.ZIndex = 5
     keybindBtn.Parent = row
     Instance.new("UICorner", keybindBtn).CornerRadius = UDim.new(1, 0)
@@ -723,7 +826,12 @@ local function addInlineFeatureRow(parent, order, labelText, initialState, initi
         toggleBtn.Text = state and "ON" or "OFF"
         toggleBtn.BackgroundColor3 = state and Color3.fromRGB(38, 175, 110) or Color3.fromRGB(92, 104, 126)
     end
-    paintToggle(initialState)
+    paintToggle(getState())
+
+    table.insert(uiSyncCallbacks, function()
+        paintToggle(getState())
+        keybindBtn.Text = getBindText()
+    end)
 
     toggleBtn.MouseButton1Click:Connect(function()
         onToggle()
@@ -737,7 +845,7 @@ local function addInlineFeatureRow(parent, order, labelText, initialState, initi
     return paintToggle, keybindBtn
 end
 
-local function addBubbleToggleRow(parent, order, labelText, initialState, onChanged)
+local function addBubbleToggleRow(parent, order, labelText, getState, onChanged)
     local row = Instance.new("Frame")
     row.LayoutOrder = order
     row.Size = UDim2.new(1, 0, 0, 46)
@@ -783,12 +891,17 @@ local function addBubbleToggleRow(parent, order, labelText, initialState, onChan
     tStroke.Thickness = 1
     tStroke.Parent = toggleBtn
 
-    local state = initialState
+    local state = getState()
     local function paint()
         toggleBtn.Text = state and "ON" or "OFF"
         toggleBtn.BackgroundColor3 = state and Color3.fromRGB(38, 175, 110) or Color3.fromRGB(92, 104, 126)
     end
     paint()
+
+    table.insert(uiSyncCallbacks, function()
+        state = getState()
+        paint()
+    end)
 
     toggleBtn.MouseButton1Click:Connect(function()
         state = not state
@@ -936,7 +1049,7 @@ local function addBubbleInputActionRow(parent, order, labelText, placeholderText
     end)
 end
 
-local function addBubbleSlider(parent, order, labelText, minVal, maxVal, initialVal, step, formatter, onChanged)
+local function addBubbleSlider(parent, order, labelText, minVal, maxVal, getValue, step, formatter, onChanged)
     local row = Instance.new("Frame")
     row.LayoutOrder = order
     row.Size = UDim2.new(1, 0, 0, 56)
@@ -1007,8 +1120,8 @@ local function addBubbleSlider(parent, order, labelText, minVal, maxVal, initial
     knobStroke.Thickness = 1.6
     knobStroke.Parent = knob
 
-    local value = initialVal
-    local function setValue(v)
+    local value = getValue()
+    local function setValue(v, notify)
         v = math.clamp(v, minVal, maxVal)
         if step and step > 0 then
             v = math.floor((v / step) + 0.5) * step
@@ -1019,14 +1132,20 @@ local function addBubbleSlider(parent, order, labelText, minVal, maxVal, initial
         fill.Size = UDim2.new(alpha, 0, 1, 0)
         knob.Position = UDim2.new(alpha, 0, 0.5, 0)
         header.Text = string.format("%s: %s", labelText, formatter(value))
-        onChanged(value)
+        if notify ~= false then
+            onChanged(value)
+        end
     end
-    setValue(initialVal)
+    setValue(value, false)
+
+    table.insert(uiSyncCallbacks, function()
+        setValue(getValue(), false)
+    end)
 
     local dragging = false
     local function updateFromX(x)
         local alpha = math.clamp((x - track.AbsolutePosition.X) / math.max(track.AbsoluteSize.X, 1), 0, 1)
-        setValue(minVal + alpha * (maxVal - minVal))
+        setValue(minVal + alpha * (maxVal - minVal), true)
     end
 
     track.InputBegan:Connect(function(input)
@@ -1053,7 +1172,7 @@ local function addBubbleSlider(parent, order, labelText, minVal, maxVal, initial
     end))
 end
 
-local function addBubbleDropdown(parent, order, labelText, initialText, getOptions, onSelect)
+local function addBubbleDropdown(parent, order, labelText, getInitialText, getOptions, onSelect)
     local row = Instance.new("Frame")
     row.LayoutOrder = order
     row.Size = UDim2.new(1, 0, 0, 46)
@@ -1091,10 +1210,14 @@ local function addBubbleDropdown(parent, order, labelText, initialText, getOptio
     dropBtn.TextSize = 11
     dropBtn.TextTruncate = Enum.TextTruncate.AtEnd
     dropBtn.TextColor3 = Color3.fromRGB(24, 32, 46)
-    dropBtn.Text = initialText .. "  v"
+    dropBtn.Text = getInitialText() .. "  v"
     dropBtn.ZIndex = 5
     dropBtn.Parent = row
     Instance.new("UICorner", dropBtn).CornerRadius = UDim.new(1, 0)
+
+    table.insert(uiSyncCallbacks, function()
+        dropBtn.Text = getInitialText() .. "  v"
+    end)
 
     local dStroke = Instance.new("UIStroke")
     dStroke.Color = Color3.fromRGB(20, 26, 38)
@@ -1195,13 +1318,14 @@ refreshStatusCard = function()
     cardWallLabel.Text = "Wall Check: " .. (Config.WallCheck and "ON" or "OFF")
     StatusCard.Visible = Config.ShowStatusCard
 end
+table.insert(uiSyncCallbacks, refreshStatusCard)
 
 -- Config Tab
 addBubbleToggleRow(
     configPage,
     1,
     "Status Card",
-    Config.ShowStatusCard,
+    function() return Config.ShowStatusCard end,
     function(v)
         Config.ShowStatusCard = v
         refreshStatusCard()
@@ -1223,6 +1347,7 @@ addBubbleActionRow(
         local payload = {
             LockEnabled = Config.LockEnabled,
             ToggleKey = Config.ToggleKey.Name,
+            ToggleKeyIsMouse = isMouseBind(Config.ToggleKey),
             WallCheck = Config.WallCheck,
             WallCheckKey = Config.WallCheckKey.Name,
             TargetPart = Config.TargetPart,
@@ -1251,6 +1376,19 @@ addBubbleActionRow(
 addBubbleActionRow(
     configPage,
     3,
+    "Load Config",
+    "Load saved settings from file",
+    "Load",
+    function(btn)
+        local ok, status = loadConfigFile()
+        btn.Text = ok and "Loaded" or status
+        task.delay(1.2, function() if btn.Parent then btn.Text = "Load" end end)
+    end
+)
+
+addBubbleActionRow(
+    configPage,
+    4,
     "Delete Config",
     "Remove saved config file",
     "Delete",
@@ -1275,8 +1413,8 @@ paintAimbotToggle, aimKeybindBtn = addInlineFeatureRow(
     aimbotPage,
     1,
     "Aimbot",
-    Config.LockEnabled,
-    Config.ToggleKey,
+    function() return Config.LockEnabled end,
+    function() return formatBindLabel(Config.ToggleKey) end,
     function()
         Config.LockEnabled = not Config.LockEnabled
         paintAimbotToggle(Config.LockEnabled)
@@ -1284,7 +1422,7 @@ paintAimbotToggle, aimKeybindBtn = addInlineFeatureRow(
     end,
     function()
         if listeningTarget == "WallCheck" then
-            wallKeybindBtn.Text = Config.WallCheckKey.Name
+            wallKeybindBtn.Text = formatBindLabel(Config.WallCheckKey)
         end
         listeningTarget = "Aimbot"
     end
@@ -1294,8 +1432,8 @@ paintWallToggle, wallKeybindBtn = addInlineFeatureRow(
     aimbotPage,
     2,
     "Wall Check",
-    Config.WallCheck,
-    Config.WallCheckKey,
+    function() return Config.WallCheck end,
+    function() return formatBindLabel(Config.WallCheckKey) end,
     function()
         Config.WallCheck = not Config.WallCheck
         paintWallToggle(Config.WallCheck)
@@ -1303,7 +1441,7 @@ paintWallToggle, wallKeybindBtn = addInlineFeatureRow(
     end,
     function()
         if listeningTarget == "Aimbot" then
-            aimKeybindBtn.Text = Config.ToggleKey.Name
+            aimKeybindBtn.Text = formatBindLabel(Config.ToggleKey)
         end
         listeningTarget = "WallCheck"
     end
@@ -1313,7 +1451,7 @@ addBubbleDropdown(
     aimbotPage,
     3,
     "Aim Part",
-    Config.TargetPart,
+    function() return Config.TargetPart end,
     function()
         return {
             { id = "HumanoidRootPart", label = "HumanoidRootPart", active = Config.TargetPart == "HumanoidRootPart" },
@@ -1338,7 +1476,10 @@ addBubbleDropdown(
     aimbotPage,
     4,
     "Whitelist",
-    "0 Players",
+    function()
+        local n = countWhitelist()
+        return string.format("%d Player%s", n, n == 1 and "" or "s")
+    end,
     function()
         local opts = {}
         for _, plr in ipairs(Players:GetPlayers()) do
@@ -1371,21 +1512,21 @@ addBubbleDropdown(
     end
 )
 
-addBubbleToggleRow(aimbotPage, 5, "FOV", Config.ShowFOV, function(v) Config.ShowFOV = v end)
-addBubbleSlider(aimbotPage, 6, "FOV", 30, 500, Config.FOV, 5, function(v) return string.format("%dpx", math.floor(v)) end, function(v) Config.FOV = v end)
-addBubbleSlider(aimbotPage, 7, "Smoothness", 0.05, 1.00, Config.Smoothness, 0.05, function(v) return string.format("%.2f", v) end, function(v) Config.Smoothness = v end)
+addBubbleToggleRow(aimbotPage, 5, "FOV", function() return Config.ShowFOV end, function(v) Config.ShowFOV = v end)
+addBubbleSlider(aimbotPage, 6, "FOV", 30, 500, function() return Config.FOV end, 5, function(v) return string.format("%dpx", math.floor(v)) end, function(v) Config.FOV = v end)
+addBubbleSlider(aimbotPage, 7, "Smoothness", 0.05, 1.00, function() return Config.Smoothness end, 0.05, function(v) return string.format("%.2f", v) end, function(v) Config.Smoothness = v end)
 
 -- ESP Tab Toggles
-addBubbleToggleRow(espPage, 1, "Highlight Players", Config.HighlightPlayers, function(v) Config.HighlightPlayers = v end)
-addBubbleToggleRow(espPage, 2, "Show Name", Config.ShowName, function(v) Config.ShowName = v end)
-addBubbleToggleRow(espPage, 3, "Show Distance", Config.ShowDistance, function(v) Config.ShowDistance = v end)
-addBubbleToggleRow(espPage, 4, "Weapon ESP", Config.WeaponESP, function(v) Config.WeaponESP = v end)
-addBubbleToggleRow(espPage, 5, "Health", Config.ShowHealth, function(v) Config.ShowHealth = v end)
-addBubbleToggleRow(espPage, 6, "Dropped ESP", Config.DroppedESP, function(v) Config.DroppedESP = v end)
-addBubbleToggleRow(espPage, 7, "Dropped Dist", Config.DroppedShowDist, function(v) Config.DroppedShowDist = v end)
+addBubbleToggleRow(espPage, 1, "Highlight Players", function() return Config.HighlightPlayers end, function(v) Config.HighlightPlayers = v end)
+addBubbleToggleRow(espPage, 2, "Show Name", function() return Config.ShowName end, function(v) Config.ShowName = v end)
+addBubbleToggleRow(espPage, 3, "Show Distance", function() return Config.ShowDistance end, function(v) Config.ShowDistance = v end)
+addBubbleToggleRow(espPage, 4, "Weapon ESP", function() return Config.WeaponESP end, function(v) Config.WeaponESP = v end)
+addBubbleToggleRow(espPage, 5, "Health", function() return Config.ShowHealth end, function(v) Config.ShowHealth = v end)
+addBubbleToggleRow(espPage, 6, "Dropped ESP", function() return Config.DroppedESP end, function(v) Config.DroppedESP = v end)
+addBubbleToggleRow(espPage, 7, "Dropped Dist", function() return Config.DroppedShowDist end, function(v) Config.DroppedShowDist = v end)
 
 -- Misc Tab (Crate Skip + Server Tools)
-addBubbleToggleRow(miscPage, 1, "Crate Skip", Config.SkipCrateEnabled, function(v) Config.SkipCrateEnabled = v end)
+addBubbleToggleRow(miscPage, 1, "Crate Skip", function() return Config.SkipCrateEnabled end, function(v) Config.SkipCrateEnabled = v end)
 
 addBubbleInputActionRow(
     miscPage,
@@ -1929,16 +2070,27 @@ end)
 
 trackConn(UserInputService.InputBegan:Connect(function(input, gameProcessed)
     if listeningTarget then
-        if input.UserInputType == Enum.UserInputType.Keyboard and input.KeyCode ~= Enum.KeyCode.Unknown then
-            if listeningTarget == "Aimbot" then
+        if listeningTarget == "Aimbot" then
+            if input.UserInputType == Enum.UserInputType.MouseButton2 or input.UserInputType == Enum.UserInputType.MouseButton1 then
+                Config.ToggleKey = input.UserInputType
+                Config.ToggleKeyIsMouse = true
+                aimKeybindBtn.Text = formatBindLabel(input.UserInputType)
+                listeningTarget = nil
+                return
+            elseif input.UserInputType == Enum.UserInputType.Keyboard and input.KeyCode ~= Enum.KeyCode.Unknown then
                 Config.ToggleKey = input.KeyCode
-                aimKeybindBtn.Text = input.KeyCode.Name
-            elseif listeningTarget == "WallCheck" then
-                Config.WallCheckKey = input.KeyCode
-                wallKeybindBtn.Text = input.KeyCode.Name
+                Config.ToggleKeyIsMouse = false
+                aimKeybindBtn.Text = formatBindLabel(input.KeyCode)
+                listeningTarget = nil
+                return
             end
-            listeningTarget = nil
-            return
+        elseif listeningTarget == "WallCheck" then
+            if input.UserInputType == Enum.UserInputType.Keyboard and input.KeyCode ~= Enum.KeyCode.Unknown then
+                Config.WallCheckKey = input.KeyCode
+                wallKeybindBtn.Text = formatBindLabel(input.KeyCode)
+                listeningTarget = nil
+                return
+            end
         end
     end
 
@@ -1946,11 +2098,19 @@ trackConn(UserInputService.InputBegan:Connect(function(input, gameProcessed)
         return
     end
 
-    if input.KeyCode == Config.ToggleKey then
+    if isMouseBind(Config.ToggleKey) then
+        if input.UserInputType == Config.ToggleKey then
+            Config.LockEnabled = not Config.LockEnabled
+            paintAimbotToggle(Config.LockEnabled)
+            refreshStatusCard()
+        end
+    elseif input.KeyCode == Config.ToggleKey then
         Config.LockEnabled = not Config.LockEnabled
         paintAimbotToggle(Config.LockEnabled)
         refreshStatusCard()
-    elseif input.KeyCode == Config.WallCheckKey then
+    end
+
+    if input.KeyCode == Config.WallCheckKey then
         Config.WallCheck = not Config.WallCheck
         paintWallToggle(Config.WallCheck)
         refreshStatusCard()
@@ -1981,6 +2141,8 @@ GlobalStore.__FreshLockCleanup = function()
     pcall(function() if ScreenGui then ScreenGui:Destroy() end end)
 end
 
+-- Auto-load saved settings on start if present
+loadConfigFile()
 refreshStatusCard()
 
 -- Activate Aimbot tab by default
