@@ -1,0 +1,561 @@
+-- Standalone ESP Only (Permanently ON, No UI)
+
+local Players           = game:GetService("Players")
+local RunService        = game:GetService("RunService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Workspace         = game:GetService("Workspace")
+local CoreGui           = game:GetService("CoreGui")
+
+local LocalPlayer = Players.LocalPlayer
+local Camera      = Workspace.CurrentCamera or Workspace:WaitForChild("Camera")
+
+Workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(function()
+    if Workspace.CurrentCamera then
+        Camera = Workspace.CurrentCamera
+    end
+end)
+
+local Items        = ReplicatedStorage:WaitForChild("Items", 10)
+local DroppedItems = Workspace:WaitForChild("DroppedItems", 10)
+
+local Config = {
+    DroppedESP           = true,
+    DroppedMaxItems      = 20,
+    DroppedShowDist      = true,
+    WeaponESP            = true,
+    ShowEquippedOnly     = false,
+    ShowName             = true,
+    ShowDistance         = true,
+    ShowHealth           = false,
+    HighlightPlayers     = true,
+    HighlightThroughWall = true,
+    HealthBasedFill      = true,
+    PlayerFillColor      = Color3.fromRGB(255, 65, 85),
+    PlayerOutlineColor   = Color3.fromRGB(255, 255, 255),
+    PlayerFillAlpha      = 0.55,
+    PlayerOutlineAlpha   = 0.0,
+    UpdateRate           = 0.1,
+
+    Font                 = Enum.Font.GothamBold,
+    StrokeThickness      = 5.0,
+    StrokeColor          = Color3.fromRGB(15, 17, 20),
+    TextTransparency     = 0.0,
+    MaxDrawDistance      = 1500.0,
+
+    -- Dynamic head-offset tuning (lifts above game overhead badges)
+    HeadOffsetNear       = 2.60,
+    HeadOffsetFar        = 5.40,
+    HeadOffsetMinDist    = 12,
+    HeadOffsetMaxDist    = 250,
+}
+
+local RarityColors = {
+    Common    = Color3.fromRGB(215, 220, 228),
+    Uncommon  = Color3.fromRGB(110, 255, 120),
+    Rare      = Color3.fromRGB(85,  190, 255),
+    Epic      = Color3.fromRGB(240, 105, 255),
+    Legendary = Color3.fromRGB(255, 175, 45),
+    Omega     = Color3.fromRGB(255, 65,  85),
+}
+
+local GuiParent
+pcall(function()
+    local test = Instance.new("Folder")
+    test.Parent = CoreGui
+    test:Destroy()
+    GuiParent = CoreGui
+end)
+if not GuiParent then
+    GuiParent = LocalPlayer:WaitForChild("PlayerGui")
+end
+
+pcall(function()
+    local oldEsp = GuiParent:FindFirstChild("StandaloneESP_Billboards")
+    if oldEsp then oldEsp:Destroy() end
+    local oldUi = GuiParent:FindFirstChild("StandaloneESP_UI")
+    if oldUi then oldUi:Destroy() end
+end)
+
+local ESPFolder = Instance.new("Folder")
+ESPFolder.Name = "StandaloneESP_Billboards"
+ESPFolder.Parent = GuiParent
+
+local function formatCommaNumber(n)
+    local formatted = tostring(math.floor(tonumber(n) or 0))
+    while true do
+        local k
+        formatted, k = string.gsub(formatted, "^(-?%d+)(%d%d%d)", "%1,%2")
+        if k == 0 then break end
+    end
+    return formatted
+end
+
+local function styleLabel(label, textSize, color, transparency)
+    label.BackgroundTransparency = 1
+    label.Font = Config.Font
+    label.TextSize = textSize
+    label.TextColor3 = color or Color3.fromRGB(235, 238, 242)
+    label.TextTransparency = transparency or Config.TextTransparency
+    label.RichText = false
+
+    local stroke = label:FindFirstChildOfClass("UIStroke") or Instance.new("UIStroke")
+    stroke.Thickness = Config.StrokeThickness
+    stroke.Color = Config.StrokeColor
+    stroke.Transparency = 0.05
+    stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Contextual
+    stroke.Parent = label
+end
+
+local function computeHeadOffset(char, hum, dist)
+    local rigHeight = (hum and hum.HipHeight and hum.HipHeight > 0) and (hum.HipHeight + 2.2) or 5.5
+    local span = math.max(Config.HeadOffsetMaxDist - Config.HeadOffsetMinDist, 1)
+    local t = math.clamp((dist - Config.HeadOffsetMinDist) / span, 0, 1)
+    local extra = Config.HeadOffsetNear + (Config.HeadOffsetFar - Config.HeadOffsetNear) * t
+    return Vector3.new(0, (rigHeight * 0.45) + extra, 0)
+end
+
+-- ==========================================
+-- Item Name Resolution (MeshDB + Cache)
+-- ==========================================
+local MeshDB = {}
+local MeshDBLoaded = false
+
+local function LoadMeshDB()
+    if MeshDBLoaded then return end
+    MeshDBLoaded = true
+    if not Items then return end
+
+    local function scan(folder)
+        for _, item in ipairs(folder:GetChildren()) do
+            if item:IsA("Tool") then
+                local handle = item:FindFirstChild("Handle")
+                local dName = item:GetAttribute("DisplayName") or item:GetAttribute("ItemName") or item.Name
+                if tonumber(dName) then
+                    for _, cd in ipairs(item:GetChildren()) do
+                        if cd:IsA("StringValue") and (cd.Name == "ItemName" or cd.Name == "WeaponName" or cd.Name == "DisplayName") then
+                            dName = cd.Value
+                            break
+                        end
+                    end
+                end
+                if handle then
+                    local mesh = handle:FindFirstChildOfClass("SpecialMesh")
+                    if mesh and mesh.MeshId ~= "" then
+                        MeshDB[mesh.MeshId] = dName
+                        if mesh.TextureId ~= "" then
+                            MeshDB[mesh.MeshId .. mesh.TextureId] = dName
+                        end
+                    elseif handle:IsA("MeshPart") and handle.MeshId ~= "" then
+                        MeshDB[handle.MeshId] = dName
+                        if handle.TextureID ~= "" then
+                            MeshDB[handle.MeshId .. handle.TextureID] = dName
+                        end
+                    end
+                end
+            elseif item:IsA("Folder") then
+                scan(item)
+            end
+        end
+    end
+
+    pcall(function() scan(Items) end)
+end
+
+local ItemNameCache = setmetatable({}, { __mode = "k" })
+
+local function GetItemRealName(tool)
+    if ItemNameCache[tool] then return ItemNameCache[tool] end
+
+    local name = tostring(tool.Name)
+    local attr = tool:GetAttribute("ItemName") or tool:GetAttribute("DisplayName")
+    if attr then name = tostring(attr) end
+
+    if tonumber(name) and tool:IsA("Tool") and tool.ToolTip and tool.ToolTip ~= "" then
+        name = tool.ToolTip
+    end
+
+    if tonumber(name) then
+        LoadMeshDB()
+        local handle = tool:FindFirstChild("Handle") or tool
+        if handle then
+            local mesh = handle:FindFirstChildOfClass("SpecialMesh")
+            if mesh and mesh.MeshId ~= "" then
+                local res = MeshDB[mesh.MeshId .. (mesh.TextureId or "")] or MeshDB[mesh.MeshId]
+                if res then name = res end
+            elseif handle:IsA("MeshPart") and handle.MeshId ~= "" then
+                local res = MeshDB[handle.MeshId .. (handle.TextureID or "")] or MeshDB[handle.MeshId]
+                if res then name = res end
+            end
+        end
+    end
+
+    if tonumber(name) then
+        for _, child in ipairs(tool:GetChildren()) do
+            if child:IsA("StringValue") and (child.Name == "ItemName" or child.Name == "WeaponName" or child.Name == "DisplayName") then
+                name = child.Value
+                break
+            end
+        end
+    end
+
+    local cleaned = string.gsub(tostring(name), "[Ii][Tt][Ee][Mm]", "")
+    cleaned = string.match(cleaned, "^%s*(.-)%s*$")
+    local finalName = (cleaned ~= "" and cleaned) or name
+    ItemNameCache[tool] = finalName
+    return finalName
+end
+
+local function getDroppedRarityColor(model)
+    if model.Name == "Money" then
+        return Color3.fromRGB(95, 245, 145)
+    end
+    if Items then
+        for _, folder in ipairs(Items:GetChildren()) do
+            if folder:IsA("Folder") then
+                local item = folder:FindFirstChild(model.Name)
+                if item then
+                    local rarity = item:GetAttribute("RarityName")
+                    if rarity and RarityColors[rarity] then
+                        return RarityColors[rarity]
+                    end
+                end
+            end
+        end
+    end
+    return Color3.fromRGB(235, 238, 242)
+end
+
+-- ==========================================
+-- Player Weapon / Inventory + Outline/Fill ESP
+-- ==========================================
+local PlayerESP = {}
+
+local function cleanupPlayerESP(player)
+    local entry = PlayerESP[player]
+    if not entry then return end
+    pcall(function() if entry.gui then entry.gui:Destroy() end end)
+    pcall(function() if entry.highlight then entry.highlight:Destroy() end end)
+    PlayerESP[player] = nil
+end
+
+local function ensurePlayerBillboard(player, adornee)
+    local entry = PlayerESP[player]
+    if entry and entry.gui and entry.gui.Parent then
+        entry.gui.Adornee = adornee
+        return entry
+    end
+
+    local gui = Instance.new("BillboardGui")
+    gui.Name = "PlayerESP_" .. player.Name
+    gui.Adornee = adornee
+    gui.Size = UDim2.fromOffset(300, 180)
+    gui.StudsOffset = Vector3.new(0, Config.HeadOffsetNear, 0)
+    gui.AlwaysOnTop = true
+    gui.Active = false
+    gui.ClipsDescendants = false
+    gui.MaxDistance = Config.MaxDrawDistance
+    gui.Parent = ESPFolder
+
+    local layout = Instance.new("UIListLayout")
+    layout.SortOrder = Enum.SortOrder.LayoutOrder
+    layout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+    layout.VerticalAlignment = Enum.VerticalAlignment.Bottom
+    layout.Padding = UDim.new(0, 1)
+    layout.Parent = gui
+
+    local header = Instance.new("TextLabel")
+    header.Name = "Header"
+    header.LayoutOrder = 1
+    header.Size = UDim2.new(1, 0, 0, 26)
+    styleLabel(header, 22, Color3.fromRGB(235, 238, 242), Config.TextTransparency)
+    header.Parent = gui
+
+    local weaponsContainer = Instance.new("Frame")
+    weaponsContainer.Name = "Weapons"
+    weaponsContainer.LayoutOrder = 2
+    weaponsContainer.BackgroundTransparency = 1
+    weaponsContainer.Size = UDim2.new(1, 0, 0, 0)
+    weaponsContainer.AutomaticSize = Enum.AutomaticSize.Y
+    weaponsContainer.Parent = gui
+
+    local wLayout = Instance.new("UIListLayout")
+    wLayout.SortOrder = Enum.SortOrder.LayoutOrder
+    wLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+    wLayout.Padding = UDim.new(0, 0)
+    wLayout.Parent = weaponsContainer
+
+    local hl = Instance.new("Highlight")
+    hl.Name = "PlayerHighlight_" .. player.Name
+    hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+    hl.FillTransparency = Config.PlayerFillAlpha
+    hl.OutlineTransparency = Config.PlayerOutlineAlpha
+    hl.OutlineColor = Config.PlayerOutlineColor
+    hl.Enabled = false
+    hl.Parent = ESPFolder
+
+    entry = {
+        gui = gui,
+        header = header,
+        weaponsContainer = weaponsContainer,
+        weaponLabels = {},
+        highlight = hl,
+    }
+    PlayerESP[player] = entry
+    return entry
+end
+
+local function GetPlayerWeapons(player)
+    local equipped, backpack = {}, {}
+    local char = player.Character
+
+    if char then
+        for _, item in ipairs(char:GetChildren()) do
+            if item:IsA("Tool") and item.Name ~= "Fists" then
+                table.insert(equipped, { tool = item, isEquipped = true })
+            end
+        end
+    end
+
+    local bp = player:FindFirstChildOfClass("Backpack") or player:FindFirstChild("Backpack")
+    if bp then
+        for _, item in ipairs(bp:GetChildren()) do
+            if item:IsA("Tool") and item.Name ~= "Fists" then
+                table.insert(backpack, { tool = item, isEquipped = false })
+            end
+        end
+    end
+
+    local out = {}
+    for _, e in ipairs(equipped) do table.insert(out, e) end
+    for _, e in ipairs(backpack) do table.insert(out, e) end
+    return out
+end
+
+local function setWeaponLabelCount(entry, count)
+    for i = #entry.weaponLabels + 1, count do
+        local lbl = Instance.new("TextLabel")
+        lbl.Name = "Weapon_" .. i
+        lbl.LayoutOrder = i
+        lbl.Size = UDim2.new(1, 0, 0, 20)
+        lbl.Parent = entry.weaponsContainer
+        entry.weaponLabels[i] = lbl
+    end
+    for i = count + 1, #entry.weaponLabels do
+        entry.weaponLabels[i].Visible = false
+    end
+end
+
+Players.PlayerRemoving:Connect(cleanupPlayerESP)
+
+task.spawn(function()
+    while true do
+        task.wait(Config.UpdateRate)
+
+        local camPos = Camera and Camera.CFrame.Position
+        local myRoot = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+        local originPos = camPos or (myRoot and myRoot.Position)
+
+        for _, p in ipairs(Players:GetPlayers()) do
+            if p ~= LocalPlayer then
+                local char = p.Character
+                local hum  = char and char:FindFirstChildOfClass("Humanoid")
+                local head = char and char:FindFirstChild("Head")
+                local root = head or (char and char:FindFirstChild("HumanoidRootPart"))
+
+                if not char or not hum or not root or hum.Health <= 0 then
+                    cleanupPlayerESP(p)
+                else
+                    local ok, err = pcall(function()
+                        local entry = ensurePlayerBillboard(p, root)
+                        local dist = originPos and (originPos - root.Position).Magnitude or 0
+
+                        entry.gui.MaxDistance = Config.MaxDrawDistance
+                        entry.gui.StudsOffset = computeHeadOffset(char, hum, dist)
+                        entry.gui.Enabled = true
+
+                        entry.highlight.Enabled = Config.HighlightPlayers
+                        entry.highlight.Adornee = char
+                        entry.highlight.DepthMode = Config.HighlightThroughWall
+                            and Enum.HighlightDepthMode.AlwaysOnTop
+                            or Enum.HighlightDepthMode.Occluded
+                        entry.highlight.FillTransparency = Config.PlayerFillAlpha
+                        entry.highlight.OutlineTransparency = Config.PlayerOutlineAlpha
+                        entry.highlight.OutlineColor = Config.PlayerOutlineColor
+
+                        if Config.HealthBasedFill then
+                            local hpPct = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
+                            entry.highlight.FillColor = Color3.fromRGB(255 * (1 - hpPct), 255 * hpPct, 0)
+                        else
+                            entry.highlight.FillColor = Config.PlayerFillColor
+                        end
+
+                        local parts = {}
+                        if Config.ShowName then table.insert(parts, p.Name) end
+                        if Config.ShowDistance and originPos then
+                            table.insert(parts, string.format("%dm", math.floor(dist)))
+                        end
+                        entry.header.Text = table.concat(parts, "  ")
+                        entry.header.Visible = #parts > 0
+                        styleLabel(entry.header, 22, Color3.fromRGB(235, 238, 242), Config.TextTransparency)
+
+                        local list = Config.WeaponESP and GetPlayerWeapons(p) or {}
+                        setWeaponLabelCount(entry, #list)
+                        for idx, item in ipairs(list) do
+                            local lbl = entry.weaponLabels[idx]
+                            local rarity = item.tool:GetAttribute("RarityName") or "Common"
+                            local baseColor = RarityColors[rarity] or Color3.fromRGB(235, 238, 242)
+                            local realName = GetItemRealName(item.tool)
+
+                            lbl.Text = realName
+                            lbl.Visible = not Config.ShowEquippedOnly or item.isEquipped
+                            if item.isEquipped then
+                                styleLabel(lbl, 17, baseColor:Lerp(Color3.new(1, 1, 1), 0.25), 0.0)
+                            else
+                                styleLabel(lbl, 15, baseColor:Lerp(Color3.fromRGB(90, 95, 105), 0.45), 0.1)
+                            end
+                        end
+                    end)
+                    if not ok then
+                        warn("[StandaloneESP] Player update error for " .. p.Name .. ": " .. tostring(err))
+                    end
+                end
+            end
+        end
+    end
+end)
+
+-- ==========================================
+-- Dropped Items Billboard ESP
+-- ==========================================
+local DroppedESPMap = {}
+
+local function cleanupDroppedESP(model)
+    local entry = DroppedESPMap[model]
+    if not entry then return end
+    pcall(function() if entry.gui then entry.gui:Destroy() end end)
+    pcall(function() if entry.highlight then entry.highlight:Destroy() end end)
+    DroppedESPMap[model] = nil
+end
+
+local function ensureDroppedBillboard(model, zone)
+    local entry = DroppedESPMap[model]
+    if entry and entry.gui and entry.gui.Parent then
+        entry.gui.Adornee = zone
+        return entry
+    end
+
+    local gui = Instance.new("BillboardGui")
+    gui.Name = "DroppedESP_" .. model.Name
+    gui.Adornee = zone
+    gui.Size = UDim2.fromOffset(220, 62)
+    gui.StudsOffset = Vector3.new(0, 1.2, 0)
+    gui.AlwaysOnTop = true
+    gui.MaxDistance = Config.MaxDrawDistance
+    gui.Parent = ESPFolder
+
+    local layout = Instance.new("UIListLayout")
+    layout.SortOrder = Enum.SortOrder.LayoutOrder
+    layout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+    layout.VerticalAlignment = Enum.VerticalAlignment.Center
+    layout.Padding = UDim.new(0, 0)
+    layout.Parent = gui
+
+    local title = Instance.new("TextLabel")
+    title.Name = "Title"
+    title.LayoutOrder = 1
+    title.Size = UDim2.new(1, 0, 0, 24)
+    styleLabel(title, 19, Color3.fromRGB(235, 238, 242), Config.TextTransparency)
+    title.Parent = gui
+
+    local meta = Instance.new("TextLabel")
+    meta.Name = "Meta"
+    meta.LayoutOrder = 2
+    meta.Size = UDim2.new(1, 0, 0, 18)
+    styleLabel(meta, 14, Color3.fromRGB(190, 196, 206), 0.05)
+    meta.Parent = gui
+
+    local hl = Instance.new("Highlight")
+    hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+    hl.FillTransparency = 0.7
+    hl.OutlineTransparency = 0.2
+    hl.Adornee = model
+    hl.Parent = ESPFolder
+
+    entry = { gui = gui, title = title, meta = meta, highlight = hl }
+    DroppedESPMap[model] = entry
+    return entry
+end
+
+RunService.Heartbeat:Connect(function()
+    if not DroppedItems or not Config.DroppedESP then
+        for model in pairs(DroppedESPMap) do
+            cleanupDroppedESP(model)
+        end
+        return
+    end
+
+    local myRoot = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+    if not myRoot then return end
+
+    local candidates = {}
+    for _, model in ipairs(DroppedItems:GetChildren()) do
+        local zone = model:IsA("Model") and model:FindFirstChild("PickUpZone")
+        if zone and zone:IsA("BasePart") and not model:GetAttribute("Locked") then
+            table.insert(candidates, {
+                model = model,
+                zone = zone,
+                dist = (zone.Position - myRoot.Position).Magnitude,
+            })
+        end
+    end
+
+    table.sort(candidates, function(a, b) return a.dist < b.dist end)
+
+    local keep = {}
+    for i = 1, math.min(Config.DroppedMaxItems, #candidates) do
+        local c = candidates[i]
+        keep[c.model] = true
+
+        local entry = ensureDroppedBillboard(c.model, c.zone)
+        entry.gui.MaxDistance = Config.MaxDrawDistance
+
+        local color = getDroppedRarityColor(c.model)
+        local amt = tonumber(c.model:GetAttribute("Amount")) or 1
+
+        entry.highlight.OutlineColor = color
+        entry.highlight.FillColor = color
+        entry.highlight.Enabled = true
+
+        if c.model.Name == "Money" then
+            entry.title.Text = "$" .. formatCommaNumber(amt > 0 and amt or 0)
+        else
+            entry.title.Text = c.model.Name
+        end
+        styleLabel(entry.title, 19, color, Config.TextTransparency)
+
+        local metaParts = {}
+        if c.model.Name ~= "Money" and amt > 1 then
+            table.insert(metaParts, "x" .. formatCommaNumber(amt))
+        end
+        if Config.DroppedShowDist then
+            table.insert(metaParts, string.format("%dm", math.floor(c.dist)))
+        end
+        entry.meta.Text = table.concat(metaParts, "  •  ")
+        styleLabel(entry.meta, 14, Color3.fromRGB(190, 196, 206), 0.05)
+        entry.meta.Visible = #metaParts > 0
+    end
+
+    for model in pairs(DroppedESPMap) do
+        if not keep[model] or not model.Parent then
+            cleanupDroppedESP(model)
+        end
+    end
+end)
+
+Players.PlayerRemoving:Connect(function(player)
+    if player == LocalPlayer then
+        for p in pairs(PlayerESP) do cleanupPlayerESP(p) end
+        for m in pairs(DroppedESPMap) do cleanupDroppedESP(m) end
+        pcall(function() ESPFolder:Destroy() end)
+    end
+end)
